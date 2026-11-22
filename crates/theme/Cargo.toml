@@ -1,0 +1,15 @@
+[package]
+name = "migration-theme"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced.workspace = true
+crownos-config = { workspace = true, optional = true }
+
+[features]
+default = []
+crownos-config = ["dep:crownos-config"]
+
+[dev-dependencies]
+iced_test.workspace = true

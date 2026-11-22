@@ -1,0 +1,38 @@
+/*
+ * Compiled by build.rs via embed-resource. Attaches the elevation manifest and
+ * the version block Windows shows in the UAC consent dialog.
+ */
+
+#define RT_MANIFEST 24
+#define CREATEPROCESS_MANIFEST_RESOURCE_ID 1
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "migration-assistant.manifest"
+
+1 VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L  /* VOS_NT_WINDOWS32 */
+FILETYPE        0x1L      /* VFT_APP */
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "CrownOS\0"
+            VALUE "FileDescription",  "Migration Assistant\0"
+            VALUE "FileVersion",      "0.1.0.0\0"
+            VALUE "InternalName",     "migration-assistant\0"
+            VALUE "LegalCopyright",   "CrownOS\0"
+            VALUE "OriginalFilename", "migration-assistant.exe\0"
+            VALUE "ProductName",      "Migration Assistant\0"
+            VALUE "ProductVersion",   "0.1.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

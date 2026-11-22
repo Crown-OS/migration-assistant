@@ -1,0 +1,10 @@
+[package]
+name = "migration-staging"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+migration-payload.workspace = true
+migration-oobe.workspace = true
+thiserror.workspace = true

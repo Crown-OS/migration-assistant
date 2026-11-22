@@ -1,0 +1,18 @@
+//! Everything that must be true before the disk is touched. Every blocker is discovered and
+//! reported together, before any mutation.
+
+mod evaluate;
+mod facts;
+mod report;
+
+pub use evaluate::evaluate;
+pub use facts::{Encryption, Facts, Firmware, SecureBoot, ShrinkSupport};
+pub use report::{Finding, Report, Severity};
+
+use crate::util::bytes::{GIB, MIB};
+
+/// `copytoram=y` holds the whole squashfs in RAM alongside the running installer.
+pub const MIN_RAM_BYTES: u64 = 4 * GIB;
+
+/// Below this the shared ESP may not fit more than one or two Linux kernels.
+pub const ROOMY_ESP_BYTES: u64 = 300 * MIB;

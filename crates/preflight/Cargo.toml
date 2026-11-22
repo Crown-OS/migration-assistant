@@ -1,0 +1,8 @@
+[package]
+name = "migration-preflight"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+migration-disk.workspace = true

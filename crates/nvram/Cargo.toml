@@ -1,0 +1,13 @@
+[package]
+name = "migration-nvram"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+migration-disk.workspace = true
+migration-payload.workspace = true
+migration-platform.workspace = true
+anyhow.workspace = true
+efivar.workspace = true
+uuid.workspace = true

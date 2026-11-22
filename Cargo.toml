@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["legacy"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+migration-util = { path = "crates/util" }
+migration-disk = { path = "crates/disk" }
+migration-oobe = { path = "crates/oobe" }
+migration-payload = { path = "crates/payload" }
+migration-staging = { path = "crates/staging" }
+migration-preflight = { path = "crates/preflight" }
+migration-platform = { path = "crates/platform" }
+migration-platform-windows = { path = "crates/platform-windows" }
+migration-platform-linux = { path = "crates/platform-linux" }
+migration-nvram = { path = "crates/nvram" }
+migration-app = { path = "crates/app" }
+migration-theme = { path = "crates/theme" }
+migration-widgets = { path = "crates/widgets" }
+migration-partition-editor = { path = "crates/partition-editor" }
+migration-ui = { path = "crates/ui" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+efivar = "2"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.23"
+rustix = { version = "1", features = ["fs", "mount", "process"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+iced = { version = "0.14.0", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "crisp",
+    "web-colors",
+    "thread-pool",
+    "x11",
+    "wayland",
+    "canvas",
+    "svg",
+    "tokio",
+    "advanced",
+] }
+iced_test = "0.14.0"
+blinc_icons = "0.5.1"
+crownos-config = { path = "../crownos-config", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+embed-resource = "3"
+
+[package]
+name = "migration-assistant"
+version.workspace = true
+edition.workspace = true
+description = "Migrates a Windows or Linux PC to CrownOS by staging a live installer and handing off to it on the next boot."
+
+[dependencies]
+anyhow.workspace = true
+migration-platform.workspace = true
+migration-ui.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+migration-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+migration-platform-linux.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[profile.dev]
+split-debuginfo = "unpacked"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

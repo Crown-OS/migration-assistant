@@ -1,0 +1,8 @@
+[package]
+name = "migration-payload"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+anyhow.workspace = true

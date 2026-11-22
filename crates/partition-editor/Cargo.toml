@@ -1,0 +1,12 @@
+[package]
+name = "migration-partition-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-theme.workspace = true
+migration-util.workspace = true
+iced.workspace = true
+
+[dev-dependencies]
+iced_test.workspace = true

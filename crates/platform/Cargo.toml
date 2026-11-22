@@ -1,0 +1,11 @@
+[package]
+name = "migration-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+migration-disk.workspace = true
+migration-preflight.workspace = true
+anyhow.workspace = true
+efivar.workspace = true

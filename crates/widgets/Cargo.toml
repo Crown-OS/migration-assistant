@@ -1,0 +1,12 @@
+[package]
+name = "migration-widgets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-theme.workspace = true
+iced.workspace = true
+blinc_icons.workspace = true
+
+[dev-dependencies]
+iced_test.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "migration-disk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+migration-util.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
