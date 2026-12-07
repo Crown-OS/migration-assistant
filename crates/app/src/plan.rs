@@ -90,6 +90,7 @@ impl Plan {
                 },
                 keep_windows: true,
                 ai_features: AiFeatures::default(),
+                ai_level: None,
                 windows_apps: WindowsApps::default(),
                 browser: Browser::default(),
                 developer_tools: DeveloperTools::default(),

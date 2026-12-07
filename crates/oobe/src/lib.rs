@@ -57,6 +57,10 @@ pub struct Install {
     /// before the option existed, which means it was never offered.
     #[serde(default, skip_serializing_if = "AiFeatures::is_disabled")]
     pub ai_features: AiFeatures,
+    /// How much AI the user chose. Absent in payloads written before the
+    /// level existed: then [`ai_features`](Self::ai_features) decides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_level: Option<AiLevel>,
     /// Whether Wine is set up on the new system's first boot that is online.
     /// Absent in payloads written before the option existed.
     #[serde(default, skip_serializing_if = "WindowsApps::is_disabled")]
@@ -88,6 +92,19 @@ impl AiFeatures {
     fn is_disabled(&self) -> bool {
         *self == Self::Disabled
     }
+}
+
+/// How much AI the installed system gets, least first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiLevel {
+    /// Written as `off`.
+    #[default]
+    Off,
+    /// Written as `minimal`.
+    Minimal,
+    /// Written as `advanced`.
+    Advanced,
 }
 
 /// Whether Windows programs run on the installed system.
@@ -275,6 +292,7 @@ mod tests {
                 },
                 keep_windows: true,
                 ai_features: AiFeatures::Disabled,
+                ai_level: None,
                 windows_apps: WindowsApps::Disabled,
                 browser: Browser::Chromium,
                 developer_tools: DeveloperTools::default(),
@@ -356,6 +374,16 @@ mod tests {
                 wire_name
             );
         }
+    }
+
+    #[test]
+    fn an_ai_level_round_trips() {
+        let mut original = sample();
+        original.install.ai_features = AiFeatures::Enabled;
+        original.install.ai_level = Some(AiLevel::Advanced);
+        let json = original.to_json().expect("serialize");
+        assert!(json.contains(r#""ai_level": "advanced""#), "{json}");
+        assert_eq!(Oobe::from_json(&json).expect("deserialize"), original);
     }
 
     /// Disabled is left out, so the golden shape below is a payload from before
