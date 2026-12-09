@@ -14,6 +14,7 @@ const MAGIC_LEN: u64 = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     root: PathBuf,
+    kernel: String,
 }
 
 impl Source {
@@ -42,8 +43,34 @@ impl Source {
 
     pub fn from_path(root: &Path) -> Result<Self> {
         ensure!(root.is_dir(), "{} is not a directory", root.display());
+        let boot = root.join("crownos/boot/x86_64");
+        let mut kernel = None;
+        for entry in fs::read_dir(&boot).with_context(|| {
+            format!(
+                "could not read the CrownOS boot files in {}",
+                boot.display()
+            )
+        })? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(candidate) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("vmlinuz-"))
+                .filter(|candidate| !candidate.is_empty())
+                && entry.path().is_file()
+            {
+                ensure!(
+                    kernel.is_none(),
+                    "{} contains multiple kernels",
+                    boot.display()
+                );
+                kernel = Some(candidate.to_owned());
+            }
+        }
         let source = Self {
             root: root.to_path_buf(),
+            kernel: kernel
+                .with_context(|| format!("{} does not contain a kernel", boot.display()))?,
         };
         if let Some(missing) = PayloadFile::ALL
             .into_iter()
@@ -52,14 +79,14 @@ impl Source {
             bail!(
                 "{} does not contain a CrownOS payload — {} is missing",
                 root.display(),
-                missing.iso_path()
+                missing.iso_path(&source.kernel).display()
             );
         }
         Ok(source)
     }
 
     pub fn path(&self, file: PayloadFile) -> PathBuf {
-        self.root.join(file.iso_path())
+        self.root.join(file.iso_path(&self.kernel))
     }
 
     pub fn size(&self) -> Result<PayloadSize> {
@@ -128,6 +155,7 @@ pub mod fixtures {
 
     use super::PayloadFile;
 
+    pub const KERNEL_NAME: &str = "linux";
     pub const KERNEL: &[u8] = b"MZ\x90\x00kernel";
     pub const INITRAMFS: &[u8] = b"\x1f\x8b initramfs";
     pub const ROOT_IMAGE: &[u8] = b"hsqs squashfs contents";
@@ -150,7 +178,7 @@ pub mod fixtures {
         }
 
         pub fn write(&self, file: PayloadFile, contents: &[u8]) {
-            let path = self.root.join(file.iso_path());
+            let path = self.root.join(file.iso_path(KERNEL_NAME));
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("fixture directory");
             }
@@ -183,6 +211,25 @@ mod tests {
     }
 
     #[test]
+    fn an_older_iso_uses_its_matching_kernel_and_initramfs() -> Result<()> {
+        let tree = IsoTree::valid("source-legacy");
+        for file in [PayloadFile::Kernel, PayloadFile::Initramfs] {
+            fs::rename(
+                tree.root.join(file.iso_path(KERNEL_NAME)),
+                tree.root.join(file.iso_path("linux-cachyos")),
+            )?;
+        }
+        let source = Source::from_path(&tree.root)?;
+        source.verify()?;
+        assert_eq!(
+            source.path(PayloadFile::Initramfs),
+            tree.root
+                .join(PayloadFile::Initramfs.iso_path("linux-cachyos"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_explicit_path_is_used_by_discovery() {
         let tree = IsoTree::valid("source-explicit");
         assert!(Source::discover(Some(&tree.root)).is_ok());
@@ -191,17 +238,27 @@ mod tests {
     #[test]
     fn a_missing_file_is_named() {
         let tree = IsoTree::valid("source-missing");
-        std::fs::remove_file(tree.root.join(PayloadFile::Initramfs.iso_path())).expect("remove");
+        std::fs::remove_file(tree.root.join(PayloadFile::Initramfs.iso_path(KERNEL_NAME)))
+            .expect("remove");
         let error = Source::from_path(&tree.root)
             .expect_err("incomplete")
             .to_string();
-        assert!(error.contains(PayloadFile::Initramfs.iso_path()), "{error}");
+        assert!(
+            error.contains(
+                &*PayloadFile::Initramfs
+                    .iso_path(KERNEL_NAME)
+                    .to_string_lossy()
+            ),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_file_is_not_a_payload_directory() {
         let tree = IsoTree::valid("source-notadir");
-        assert!(Source::from_path(&tree.root.join(PayloadFile::Kernel.iso_path())).is_err());
+        assert!(
+            Source::from_path(&tree.root.join(PayloadFile::Kernel.iso_path(KERNEL_NAME))).is_err()
+        );
     }
 
     #[test]

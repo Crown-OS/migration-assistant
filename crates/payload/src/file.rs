@@ -1,5 +1,7 @@
 //! The three payload files and their paths in an extracted ISO and on the staging medium.
 
+use std::path::PathBuf;
+
 use migration_util::path::to_efi_path;
 
 /// Staging directory relative to the medium's root; doubles as the kernel's `archisobasedir`.
@@ -26,12 +28,14 @@ impl PayloadFile {
         }
     }
 
-    /// Location inside a CrownOS ISO (`install_dir` is `crownos`, the kernel is CachyOS's).
-    pub const fn iso_path(self) -> &'static str {
+    /// Location inside an extracted CrownOS ISO.
+    pub(crate) fn iso_path(self, kernel: &str) -> PathBuf {
         match self {
-            Self::Kernel => "crownos/boot/x86_64/vmlinuz-linux-cachyos",
-            Self::Initramfs => "crownos/boot/x86_64/initramfs-linux-cachyos.img",
-            Self::RootImage => "crownos/x86_64/airootfs.sfs",
+            Self::Kernel => PathBuf::from("crownos/boot/x86_64").join(format!("vmlinuz-{kernel}")),
+            Self::Initramfs => {
+                PathBuf::from("crownos/boot/x86_64").join(format!("initramfs-{kernel}.img"))
+            }
+            Self::RootImage => PathBuf::from("crownos/x86_64/airootfs.sfs"),
         }
     }
 
