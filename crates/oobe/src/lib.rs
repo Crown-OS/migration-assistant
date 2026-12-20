@@ -57,6 +57,10 @@ pub struct Install {
     /// before the option existed, which means it was never offered.
     #[serde(default, skip_serializing_if = "AiFeatures::is_disabled")]
     pub ai_features: AiFeatures,
+    /// How much AI the user chose. Absent in payloads written before the
+    /// level existed: then [`ai_features`](Self::ai_features) decides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_level: Option<AiLevel>,
     /// Whether Wine is set up on the new system's first boot that is online.
     /// Absent in payloads written before the option existed.
     #[serde(default, skip_serializing_if = "WindowsApps::is_disabled")]
@@ -69,6 +73,10 @@ pub struct Install {
     /// were chosen.
     #[serde(default, skip_serializing_if = "DeveloperTools::is_none")]
     pub developer_tools: DeveloperTools,
+    /// Whether to set up Android apps. Absent in payloads written before the
+    /// option existed, which means it was never offered.
+    #[serde(default, skip_serializing_if = "AndroidApps::is_disabled")]
+    pub android_apps: AndroidApps,
 }
 
 /// Whether the hardware-accelerated AI stack is installed.
@@ -86,6 +94,19 @@ impl AiFeatures {
     }
 }
 
+/// How much AI the installed system gets, least first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiLevel {
+    /// Written as `off`.
+    #[default]
+    Off,
+    /// Written as `minimal`.
+    Minimal,
+    /// Written as `advanced`.
+    Advanced,
+}
+
 /// Whether Windows programs run on the installed system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +117,22 @@ pub enum WindowsApps {
 }
 
 impl WindowsApps {
+    fn is_disabled(&self) -> bool {
+        *self == Self::Disabled
+    }
+}
+
+/// Whether Android apps run on the installed system, and from which image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AndroidApps {
+    #[default]
+    Disabled,
+    /// `google_play` picks the image that ships Google Play.
+    Enabled { google_play: bool },
+}
+
+impl AndroidApps {
     fn is_disabled(&self) -> bool {
         *self == Self::Disabled
     }
@@ -255,9 +292,11 @@ mod tests {
                 },
                 keep_windows: true,
                 ai_features: AiFeatures::Disabled,
+                ai_level: None,
                 windows_apps: WindowsApps::Disabled,
                 browser: Browser::Chromium,
                 developer_tools: DeveloperTools::default(),
+                android_apps: AndroidApps::Disabled,
             },
             target: Target {
                 esp_partuuid: "0fc63daf-8483-4772-8e79-3d69d8477de4".to_owned(),
@@ -335,6 +374,32 @@ mod tests {
                 wire_name
             );
         }
+    }
+
+    #[test]
+    fn an_ai_level_round_trips() {
+        let mut original = sample();
+        original.install.ai_features = AiFeatures::Enabled;
+        original.install.ai_level = Some(AiLevel::Advanced);
+        let json = original.to_json().expect("serialize");
+        assert!(json.contains(r#""ai_level": "advanced""#), "{json}");
+        assert_eq!(Oobe::from_json(&json).expect("deserialize"), original);
+    }
+
+    /// Disabled is left out, so the golden shape below is a payload from before
+    /// the option existed; enabled names the image.
+    #[test]
+    fn android_apps_are_written_only_when_chosen() {
+        let mut original = sample();
+        original.install.android_apps = AndroidApps::Enabled { google_play: true };
+        let json: serde_json::Value =
+            serde_json::from_str(&original.to_json().expect("serialize")).expect("valid json");
+        assert_eq!(
+            json["install"]["android_apps"],
+            serde_json::json!({ "enabled": { "google_play": true } })
+        );
+        let parsed: Oobe = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(parsed, original);
     }
 
     #[test]

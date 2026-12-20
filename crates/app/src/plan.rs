@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::Machine;
 use migration_disk::{Disk, MIN_LINUX_BYTES, Partition, ShrinkPlan};
 use migration_oobe::{
-    AiFeatures, Browser, DeveloperTools, Install, Locale, Oobe, Staging, SwapPlan, Target,
-    WindowsApps,
+    AiFeatures, AndroidApps, Browser, DeveloperTools, Install, Locale, Oobe, Staging, SwapPlan,
+    Target, WindowsApps,
 };
 use migration_payload::BASE_DIR;
 use migration_preflight::Severity;
@@ -90,9 +90,11 @@ impl Plan {
                 },
                 keep_windows: true,
                 ai_features: AiFeatures::default(),
+                ai_level: None,
                 windows_apps: WindowsApps::default(),
                 browser: Browser::default(),
                 developer_tools: DeveloperTools::default(),
+                android_apps: AndroidApps::default(),
             },
             target: Target {
                 esp_partuuid: self.esp_partuuid.to_string(),
