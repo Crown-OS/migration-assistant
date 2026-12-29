@@ -32,19 +32,33 @@ fn on_background(content: Element<'_, ()>) -> Element<'_, ()> {
 fn render(variant: &str, size: Size, view: Element<'_, ()>) {
     let directory =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots/widgets");
-    let written = directory.join(format!("{variant}-wgpu.png"));
-    let _ = std::fs::remove_file(&written);
+    let outputs =
+        ["wgpu", "tiny-skia"].map(|renderer| directory.join(format!("{variant}-{renderer}.png")));
+    for path in &outputs {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("cannot refresh {}: {error}", path.display());
+        }
+    }
     let settings = Settings {
         fonts: vec![Cow::Borrowed(INTER)],
         default_font: FONT,
         ..Settings::default()
     };
     let mut simulator = Simulator::with_size(settings, size, view);
-    let snapshot = simulator.snapshot(&theme()).expect("snapshot renders");
-    snapshot
-        .matches_image(directory.join(variant))
-        .expect("snapshot PNG is written");
-    assert!(written.is_file(), "{} was not written", written.display());
+    let result = simulator
+        .snapshot(&theme())
+        .and_then(|snapshot| snapshot.matches_image(directory.join(variant)));
+    assert!(
+        matches!(result, Ok(true)),
+        "cannot render {variant}: {result:?}"
+    );
+    assert_eq!(
+        outputs.iter().filter(|path| path.is_file()).count(),
+        1,
+        "expected one PNG for {variant}"
+    );
 }
 
 fn component(variant: &str, width: f32, height: f32, view: Element<'_, ()>) {
