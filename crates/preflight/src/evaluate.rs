@@ -279,6 +279,26 @@ mod tests {
     }
 
     #[test]
+    fn minimum_memory_and_efi_sizes_are_inclusive_on_both_hosts() {
+        for host in [HostOs::Linux, HostOs::Windows] {
+            let mut facts = Facts {
+                total_ram_bytes: MIN_RAM_BYTES,
+                ..Facts::healthy(host)
+            };
+            let disk = gpt_disk();
+            let partition = host_partition(400 * GIB);
+            let enough = evaluate(&disk, &partition, Some(&esp(ROOMY_ESP_BYTES)), &facts);
+            assert!(enough.at_least(Severity::Warning).next().is_none());
+
+            let small = evaluate(&disk, &partition, Some(&esp(ROOMY_ESP_BYTES - 1)), &facts);
+            assert!(!small.is_blocked());
+            assert_eq!(small.at_least(Severity::Warning).count(), 1);
+            facts.total_ram_bytes -= 1;
+            assert!(report_for(facts).is_blocked());
+        }
+    }
+
+    #[test]
     fn too_little_memory_blocks_but_an_unreadable_figure_does_not() {
         let low = Facts {
             total_ram_bytes: 2 * GIB,
