@@ -177,6 +177,9 @@ impl<P> AppState<P> {
 
     /// The install starts only from Review, and only once: nothing leads back to Review.
     pub fn advance(&mut self) -> Effect {
+        if !self.can_advance() {
+            return Effect::None;
+        }
         match (self.screen.next(), self.screen) {
             (Some(next), _) => {
                 self.go(next);
@@ -266,6 +269,9 @@ impl<P> AppState<P> {
     fn entry_in_range(&self, text: &str) -> Option<u64> {
         let machine = self.machine.as_ref()?;
         let bytes = parse_gib(text)?;
+        if machine.max_allocation() < machine.min_allocation() {
+            return None;
+        }
         let clamped = bytes.clamp(machine.min_allocation(), machine.max_allocation());
         (gib_text(clamped) == gib_text(bytes)).then_some(clamped)
     }
@@ -518,6 +524,14 @@ mod tests {
         state.edit_allocation_entry("24".to_owned());
         assert_eq!(state.allocation, minimum);
         assert!(state.allocation_entry_error().is_some());
+    }
+
+    #[test]
+    fn a_missing_plan_cannot_advance_from_review() {
+        let mut state = blank();
+        state.screen = Screen::Review;
+        assert_eq!(state.advance(), Effect::None);
+        assert_eq!(state.screen, Screen::Review);
     }
 
     #[test]

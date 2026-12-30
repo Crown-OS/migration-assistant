@@ -5,14 +5,14 @@ mod evaluate;
 mod facts;
 mod report;
 
-pub use evaluate::evaluate;
+pub use evaluate::{evaluate, evaluate_with_space};
 pub use facts::{Encryption, Facts, Firmware, HostOs, SecureBoot, ShrinkSupport};
 pub use report::{Finding, Report, Severity};
 
-use migration_util::bytes::{GIB, MIB};
+use migration_util::bytes::MIB;
 
 /// `copytoram=y` holds the whole squashfs in RAM alongside the running installer.
-pub const MIN_RAM_BYTES: u64 = 4 * GIB;
+pub use install_preflight::MIN_RAM_BYTES;
 
 /// Below this the shared ESP may not fit more than one or two Linux kernels.
 pub const ROOMY_ESP_BYTES: u64 = 300 * MIB;

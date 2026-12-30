@@ -1,12 +1,12 @@
 //! The Windows implementation of [`Platform`].
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use efivar::VarManager;
 use windows::Win32::System::SystemInformation::{
-    FIRMWARE_TYPE, FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType,
+    FIRMWARE_TYPE, FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType, GetWindowsDirectoryW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::HSTRING;
@@ -23,13 +23,26 @@ use crate::volume::{self, DriveVolume};
 use crate::wire::{self, HostLayout, PartitionList, RawFacts, RawSupportedSize};
 use crate::{Windows, powershell, privilege};
 
-const DEFAULT_SYSTEM_DRIVE: char = 'C';
+fn windows_directory() -> Result<PathBuf> {
+    let mut path = [0u16; 260];
+    // SAFETY: the API writes at most the supplied buffer size in UTF-16 units.
+    let length = unsafe { GetWindowsDirectoryW(Some(&mut path)) } as usize;
+    ensure!(
+        (1..path.len()).contains(&length),
+        "Cannot identify the Windows directory."
+    );
+    Ok(PathBuf::from(String::from_utf16(&path[..length])?))
+}
 
 impl Platform for Windows {
     type Volume = DriveVolume;
 
     fn os_name() -> Cow<'static, str> {
         Cow::Borrowed("Windows")
+    }
+
+    fn journal_path() -> Result<PathBuf> {
+        Ok(windows_directory()?.join(r"CrownOS\Migration\pending.jsonl"))
     }
 
     fn require_elevation() -> Result<()> {
@@ -47,7 +60,7 @@ impl Platform for Windows {
     }
 
     fn locate_host() -> Result<HostDisk> {
-        let drive = system_drive();
+        let drive = system_drive()?;
         let layout: HostLayout = powershell::run_json(&wire::locate_script(drive))
             .with_context(|| format!("could not read the partition layout of {drive}:"))?;
         let mut partitions: Vec<Partition> =
@@ -98,16 +111,25 @@ impl Platform for Windows {
     }
 
     fn facts(_disk: &Disk, _host: &Partition) -> Result<Facts> {
-        let raw: RawFacts = powershell::run_json(&wire::facts_script(system_drive()))
+        let raw: RawFacts = powershell::run_json(&wire::facts_script(system_drive()?))
             .context("could not read Secure Boot, BitLocker and memory state")?;
         Ok(Facts {
             host: HostOs::Windows,
             firmware: firmware(),
             secure_boot: raw.secure_boot(),
             encryption: raw.encryption(),
-            shrink_support: ShrinkSupport::Online,
+            shrink_support: match raw.filesystem.as_deref() {
+                Some("NTFS") => ShrinkSupport::Online,
+                other => ShrinkSupport::Unsupported(Cow::Owned(
+                    other.unwrap_or("an unknown filesystem").to_owned(),
+                )),
+            },
             total_ram_bytes: raw.total_physical_memory.unwrap_or(0),
         })
+    }
+
+    fn check_helpers(resize: bool, dedicated: bool) -> Result<()> {
+        powershell::run(&wire::helper_script(resize, dedicated)).map(drop)
     }
 
     fn free_space(path: &Path) -> Result<u64> {
@@ -117,20 +139,24 @@ impl Platform for Windows {
     fn shrink(disk: &Disk, host: &Partition, plan: &ShrinkPlan) -> Result<()> {
         powershell::run(&wire::resize_script(
             disk_number(&disk.id)?,
-            host.number,
+            host,
+            host.partuuid
+                .context("The Windows partition has no GUID.")?,
             plan.new_size,
         ))
         .map(drop)
         .with_context(|| {
             format!(
-                "Windows refused to shrink its partition to {}. Nothing has been changed.",
+                "Windows failed to shrink its partition to {}. Check the disk before continuing.",
                 format_bytes(plan.new_size)
             )
         })
     }
 
-    fn mount_esp(_esp: &Partition) -> Result<DriveVolume> {
-        DriveVolume::mount_esp()
+    fn mount_esp(esp: &Partition) -> Result<DriveVolume> {
+        let volume = DriveVolume::mount_esp()?;
+        volume.verify(esp)?;
+        Ok(volume)
     }
 
     fn mount_image(image: &Path) -> Result<DriveVolume> {
@@ -153,20 +179,31 @@ impl Platform for Windows {
                 )
             })?
             .into();
-        Ok((
-            partition,
-            DriveVolume::assigned(letter, number, partition.number),
-        ))
+        let volume = DriveVolume::assigned(letter, number, partition.number);
+        volume.verify(&partition)?;
+        Ok((partition, volume))
     }
 
-    fn delete_partition(disk: &DiskId, number: u32) -> Result<()> {
-        powershell::run(&wire::delete_partition_script(disk_number(disk)?, number))
-            .map(drop)
-            .with_context(|| format!("could not remove partition {number} from disk {disk}"))
+    fn delete_partition(disk: &Disk, partition: &Partition) -> Result<()> {
+        let id = partition
+            .partuuid
+            .context("The temporary partition has no GUID.")?;
+        powershell::run(&wire::delete_partition_script(
+            disk_number(&disk.id)?,
+            partition,
+            id,
+        ))
+        .map(drop)
+        .with_context(|| {
+            format!(
+                "Could not remove temporary partition {} on disk {}.",
+                partition.number, disk.id
+            )
+        })
     }
 
     fn restart() -> Result<()> {
-        hidden("shutdown")
+        hidden("shutdown.exe")?
             .args(["/r", "/t", "0"])
             .spawn()
             .context("could not ask Windows to restart")?;
@@ -198,12 +235,13 @@ fn disk_number(disk: &DiskId) -> Result<u32> {
     }
 }
 
-fn system_drive() -> char {
-    std::env::var("SystemDrive")
-        .ok()
+fn system_drive() -> Result<char> {
+    windows_directory()?
+        .to_str()
         .and_then(|drive| drive.chars().next())
         .filter(char::is_ascii_alphabetic)
-        .map_or(DEFAULT_SYSTEM_DRIVE, |letter| letter.to_ascii_uppercase())
+        .map(|letter| letter.to_ascii_uppercase())
+        .context("Cannot identify the Windows system drive.")
 }
 
 fn firmware() -> Firmware {

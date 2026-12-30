@@ -1,4 +1,4 @@
-//! Building, writing, verifying and removing the `Boot####` entry and `BootNext`.
+//! Building, writing and verifying the `Boot####` entry and `BootNext`.
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use efivar::VarManager;
@@ -11,7 +11,6 @@ use uuid::Uuid;
 
 use super::KernelCmdline;
 use migration_disk::Partition;
-use migration_payload::PayloadFile;
 use migration_util::APP_NAME;
 
 const BOOT_NEXT: &str = "BootNext";
@@ -39,32 +38,43 @@ pub fn install(
     boot_partition: &Partition,
     logical_sector_size: u32,
     cmdline: &KernelCmdline,
+    mut record_intent: impl FnMut(u16) -> Result<()>,
 ) -> Result<InstalledEntry> {
+    ensure!(
+        !cmdline.auto_install && boot_partition.partuuid == Some(cmdline.staging_partuuid),
+        "The firmware request does not match a confirmed installation target."
+    );
+    ensure_no_boot_next(manager)?;
     let existing = existing_boot_ids(manager)?;
     let id = next_free_boot_id(&existing).context(
         "this PC's firmware has no free boot entry slots. Removing an unused entry from the \
          firmware's boot menu will make room.",
     )?;
 
+    let expected = hard_drive_node(boot_partition, logical_sector_size)?;
     let reused = boot_partition
         .partuuid
-        .and_then(|partuuid| firmware_node_for(manager, &existing, partuuid));
+        .and_then(|partuuid| firmware_node_for(manager, &existing, partuuid))
+        .filter(|node| node == &expected);
     let reused_firmware_node = reused.is_some();
     let hard_drive = match reused {
         Some(node) => node,
-        None => hard_drive_node(boot_partition, logical_sector_size)?,
+        None => expected,
     };
 
     let entry = build_entry(hard_drive, cmdline);
     let variable_name = id.boot_var_name();
+    ensure!(
+        !manager.exists(&Variable::new(&variable_name))?,
+        "The selected boot slot is already in use."
+    );
+    record_intent(id)?;
     manager
         .add_boot_entry(id, entry.clone())
         .map_err(|error| anyhow!("could not write the {variable_name} boot entry: {error}"))?;
 
-    if let Err(error) = verify_and_boot_next(manager, id, &variable_name, &entry) {
-        let _ = uninstall(manager, id);
-        return Err(error);
-    }
+    // A failed firmware write can still take effect. Preserve both entries for recovery.
+    verify_and_boot_next(manager, id, &variable_name, &entry)?;
     Ok(InstalledEntry {
         id,
         variable_name,
@@ -84,24 +94,30 @@ fn verify_and_boot_next(
     let written = BootEntry::read(manager, &Variable::new(variable_name))
         .map_err(|error| anyhow!("wrote {variable_name} but could not read it back: {error}"))?;
     ensure!(
-        written.optional_data == entry.optional_data,
+        &written == entry,
         "this PC's firmware did not store the boot entry's kernel command line correctly. Nothing \
          has been set to boot from it."
     );
+    ensure_no_boot_next(manager)?;
     set_boot_next(manager, id)
 }
 
-/// Clears `BootNext` first when it names `id`, so it never points at a deleted entry.
-pub fn uninstall(manager: &mut dyn VarManager, id: u16) -> Result<()> {
-    if read_boot_next(manager) == Some(id) {
-        manager
-            .delete(&Variable::new(BOOT_NEXT))
-            .map_err(|error| anyhow!("could not clear BootNext: {error}"))?;
-    }
-    let variable_name = id.boot_var_name();
-    manager
-        .delete(&Variable::new(&variable_name))
-        .map_err(|error| anyhow!("could not remove the {variable_name} boot entry: {error}"))
+fn ensure_no_boot_next(manager: &dyn VarManager) -> Result<()> {
+    ensure!(
+        !manager.exists(&Variable::new(BOOT_NEXT))?,
+        "The firmware already has a pending one-time boot entry. Resolve it before installation."
+    );
+    Ok(())
+}
+
+pub fn ensure_available(manager: &dyn VarManager) -> Result<()> {
+    ensure_no_boot_next(manager)?;
+    let existing = existing_boot_ids(manager)?;
+    ensure!(
+        next_free_boot_id(&existing).is_some(),
+        "No free firmware slots are available."
+    );
+    Ok(())
 }
 
 fn next_free_boot_id(existing: &[u16]) -> Option<u16> {
@@ -112,10 +128,29 @@ fn existing_boot_ids(manager: &dyn VarManager) -> Result<Vec<u16>> {
     let variables = manager
         .get_all_vars()
         .map_err(|error| anyhow!("could not list this PC's firmware variables: {error}"))?;
-    Ok(variables
+    let mut reserved: Vec<u16> = variables
         .filter(|variable| variable.vendor().is_efi())
         .filter_map(|variable| variable.boot_var_id())
-        .collect())
+        .collect();
+    match manager.read(&Variable::new("BootOrder")) {
+        Ok((order, _)) => {
+            ensure!(
+                order.len().is_multiple_of(2),
+                "The firmware boot order is invalid."
+            );
+            reserved.extend(
+                order
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes),
+            );
+        }
+        Err(efivar::Error::VarNotFound { .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(reserved)
 }
 
 /// A partition node the firmware itself wrote for `partuuid`, from any existing entry. Bytes
@@ -161,7 +196,7 @@ fn build_entry(hard_drive: EFIHardDrive, cmdline: &KernelCmdline) -> BootEntry {
         description: APP_NAME.to_owned(),
         file_path_list: Some(FilePathList {
             file_path: FilePath {
-                path: PayloadFile::Kernel.efi_path(),
+                path: cmdline.target.file().efi_path(),
             },
             hard_drive,
         }),
@@ -185,7 +220,7 @@ fn set_boot_next(manager: &mut dyn VarManager, id: u16) -> Result<()> {
 
 fn read_boot_next(manager: &dyn VarManager) -> Option<u16> {
     let (value, _) = manager.read(&Variable::new(BOOT_NEXT)).ok()?;
-    Some(u16::from_le_bytes(value.get(..2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(value.try_into().ok()?))
 }
 
 #[cfg(test)]

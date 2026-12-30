@@ -88,6 +88,7 @@ impl From<RawSupportedSize> for SupportedSize {
 pub struct RawFacts {
     pub secure_boot: String,
     pub encryption: String,
+    pub filesystem: Option<String>,
     pub total_physical_memory: Option<u64>,
 }
 
@@ -96,7 +97,7 @@ impl RawFacts {
         match self.secure_boot.as_str() {
             "enabled" => SecureBoot::Enabled,
             "disabled" => SecureBoot::Disabled,
-            _ => SecureBoot::Unsupported,
+            _ => SecureBoot::Unknown,
         }
     }
 
@@ -104,7 +105,7 @@ impl RawFacts {
         match self.encryption.as_str() {
             "active" => Encryption::Active,
             "available" => Encryption::Available,
-            _ => Encryption::None,
+            _ => Encryption::Unknown,
         }
     }
 }
@@ -133,12 +134,21 @@ pub fn locate_script(drive_letter: char) -> String {
     format!(
         "$system = Get-Partition -DriveLetter {letter}
 $disk = Get-Disk -Number $system.DiskNumber
+if (!$system.IsBoot -or $disk.IsReadOnly -or $disk.IsOffline -or $disk.HealthStatus -ne 'Healthy') {{ throw 'Check the Windows boot disk before installation' }}
 [pscustomobject]@{{
   Disk = $disk | Select-Object Number,PartitionStyle,Guid,Size,LogicalSectorSize
   HostPartitionNumber = $system.PartitionNumber
   Partitions = @(Get-Partition -DiskNumber $system.DiskNumber | Select-Object {PARTITION_FIELDS})
 }} | ConvertTo-Json -Depth {JSON_DEPTH} -Compress",
         letter = quote(&drive_letter.to_string()),
+    )
+}
+
+pub fn mounted_partition_script(letter: char) -> String {
+    format!(
+        "$partition = Get-Partition -DriveLetter {letter}
+if (($partition | Get-Volume).FileSystem -ne 'FAT32') {{ throw 'Expected a FAT32 partition' }}
+$partition | Select-Object {PARTITION_FIELDS} | ConvertTo-Json -Depth {JSON_DEPTH} -Compress"
     )
 }
 
@@ -156,30 +166,62 @@ pub fn supported_size_script(disk: u32, partition: u32) -> String {
     )
 }
 
-/// `Confirm-SecureBootUEFI` throws on platforms without Secure Boot, and the encryption WMI
-/// provider is absent on editions without BitLocker; both are caught as "unsupported".
+/// Unknown firmware and encryption states block the installation.
 pub fn facts_script(drive_letter: char) -> String {
     format!(
         "$secure = 'unsupported'
 try {{ if (Confirm-SecureBootUEFI) {{ $secure = 'enabled' }} else {{ $secure = 'disabled' }} }} catch {{ }}
-$encryption = 'none'
+$encryption = 'unknown'
 try {{
   $volumes = Get-CimInstance -Namespace 'root/cimv2/security/microsoftvolumeencryption' -ClassName 'Win32_EncryptableVolume' -ErrorAction Stop
-  $encryption = 'available'
   $volume = $volumes | Where-Object {{ $_.DriveLetter -eq {letter} }} | Select-Object -First 1
-  if ($volume -and $volume.ProtectionStatus -ne 0) {{ $encryption = 'active' }}
+  if ($volume -and $null -ne $volume.ProtectionStatus) {{
+    if ($volume.ProtectionStatus -eq 0) {{ $encryption = 'available' }}
+    if ($volume.ProtectionStatus -eq 1) {{ $encryption = 'active' }}
+  }}
 }} catch {{ }}
 [pscustomobject]@{{
   SecureBoot = $secure
   Encryption = $encryption
+  Filesystem = (Get-Volume -DriveLetter {drive_letter}).FileSystem
   TotalPhysicalMemory = (Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory
 }} | ConvertTo-Json -Depth {JSON_DEPTH} -Compress",
         letter = quote(&format!("{drive_letter}:")),
     )
 }
 
-pub fn resize_script(disk: u32, partition: u32, new_size: u64) -> String {
-    format!("Resize-Partition -DiskNumber {disk} -PartitionNumber {partition} -Size {new_size}")
+pub fn helper_script(resize: bool, dedicated: bool) -> String {
+    let mut commands = vec!["Get-Partition", "Get-Volume"];
+    if resize {
+        commands.push("Resize-Partition");
+    }
+    if dedicated {
+        commands.extend([
+            "New-Partition",
+            "Format-Volume",
+            "Remove-Partition",
+            "Remove-PartitionAccessPath",
+        ]);
+    }
+    format!(
+        "Get-Command -ErrorAction Stop -Name {} | Out-Null",
+        commands.join(",")
+    )
+}
+
+fn checked_partition(disk: u32, partition: &Partition, partuuid: Uuid) -> String {
+    format!("$part = Get-Partition -DiskNumber {disk} -PartitionNumber {number}
+if (!$part.Guid -or ([guid]$part.Guid) -ne ([guid]'{partuuid}') -or $part.Offset -ne {offset} -or $part.Size -ne {size}) {{ throw 'The selected partition changed' }}",
+        number=partition.number,offset=partition.offset,size=partition.size)
+}
+
+pub fn resize_script(disk: u32, host: &Partition, partuuid: Uuid, new_size: u64) -> String {
+    let checks = checked_partition(disk, host, partuuid);
+    format!(
+        "{checks}
+if (!$part.IsBoot) {{ throw 'The Windows boot partition changed' }}
+Resize-Partition -InputObject $part -Size {new_size}"
+    )
 }
 
 pub fn create_partition_script(
@@ -191,7 +233,9 @@ pub fn create_partition_script(
 ) -> String {
     format!(
         "$created = New-Partition -DiskNumber {disk} -Offset {offset} -Size {size} -DriveLetter {letter}
-Format-Volume -DriveLetter {letter} -FileSystem FAT32 -NewFileSystemLabel {label} -Force -Confirm:$false | Out-Null
+$target = Get-Partition -DriveLetter {letter}
+if ($target.DiskNumber -ne {disk} -or $target.PartitionNumber -ne $created.PartitionNumber -or $target.Guid -ne $created.Guid -or !$target.Guid -or $target.Offset -ne {offset} -or $target.Size -ne {size}) {{ throw 'Unexpected staging partition' }}
+Format-Volume -Partition $target -FileSystem FAT32 -NewFileSystemLabel {label} -Force -Confirm:$false | Out-Null
 Get-Partition -DiskNumber {disk} -PartitionNumber $created.PartitionNumber | Select-Object {PARTITION_FIELDS} | ConvertTo-Json -Depth {JSON_DEPTH} -Compress",
         label = quote(label),
     )
@@ -204,8 +248,11 @@ pub fn remove_access_path_script(disk: u32, partition: u32, letter: char) -> Str
     )
 }
 
-pub fn delete_partition_script(disk: u32, partition: u32) -> String {
-    format!("Remove-Partition -DiskNumber {disk} -PartitionNumber {partition} -Confirm:$false")
+pub fn delete_partition_script(disk: u32, partition: &Partition, partuuid: Uuid) -> String {
+    let checks = checked_partition(disk, partition, partuuid);
+    format!("{checks}
+if ($part.IsBoot -or $part.IsSystem -or ($part | Get-Volume).FileSystemLabel -ne 'CROWNSTAGE') {{ throw 'Cannot identify the temporary partition' }}
+Remove-Partition -InputObject $part -Confirm:$false")
 }
 
 #[cfg(test)]
@@ -284,6 +331,33 @@ mod tests {
         .expect("deserializes");
         assert_eq!(facts.secure_boot(), SecureBoot::Enabled);
         assert_eq!(facts.encryption(), Encryption::Available);
+    }
+
+    #[test]
+    fn missing_secure_boot_and_encryption_status_block_installation() -> serde_json::Result<()> {
+        let facts: RawFacts =
+            serde_json::from_str(r#"{"SecureBoot":"unsupported","Encryption":"unknown"}"#)?;
+        assert_eq!(facts.encryption(), Encryption::Unknown);
+        assert_eq!(facts.secure_boot(), SecureBoot::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn partition_identity_is_checked_before_formatting() -> anyhow::Result<()> {
+        let script = create_partition_script(2, 2048, 4096, 'Y', "CROWNSTAGE");
+        let (checks, format) = script
+            .split_once("Format-Volume")
+            .ok_or_else(|| anyhow::anyhow!("Missing formatter"))?;
+        for required in [
+            "$target.DiskNumber -ne 2",
+            "$target.Offset -ne 2048",
+            "$target.Size -ne 4096",
+            "$target.Guid -ne $created.Guid",
+        ] {
+            assert!(checks.contains(required));
+        }
+        assert!(format.contains("-Partition $target -FileSystem FAT32"));
+        Ok(())
     }
 
     #[test]

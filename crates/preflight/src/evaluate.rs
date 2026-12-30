@@ -9,13 +9,27 @@ use migration_util::APP_NAME;
 use migration_util::bytes::format_bytes;
 
 pub fn evaluate(disk: &Disk, host: &Partition, esp: Option<&Partition>, facts: &Facts) -> Report {
+    evaluate_with_space(disk, host, esp, facts, false)
+}
+
+pub fn evaluate_with_space(
+    disk: &Disk,
+    host: &Partition,
+    esp: Option<&Partition>,
+    facts: &Facts,
+    unallocated: bool,
+) -> Report {
     let findings = [
         firmware(facts.firmware),
         secure_boot(facts.secure_boot),
         partition_table(disk),
         host_identifier(host),
         encryption(facts.host, facts.encryption),
-        shrink_support(&facts.shrink_support),
+        if unallocated {
+            None
+        } else {
+            shrink_support(&facts.shrink_support)
+        },
         memory(facts.total_ram_bytes),
         esp.and_then(esp_size),
     ];
@@ -46,14 +60,18 @@ fn firmware(firmware: Firmware) -> Option<Finding> {
 }
 
 fn secure_boot(state: SecureBoot) -> Option<Finding> {
+    if state == SecureBoot::Unknown {
+        return Some(Finding::new(
+            Severity::Blocker,
+            "Secure Boot status is unknown",
+            "Check the firmware settings before you continue.",
+        ));
+    }
     (state == SecureBoot::Enabled).then(|| {
         Finding::new(
             Severity::Blocker,
             "Secure Boot is turned on",
-            "The staged Linux kernel is not signed by a key this PC's firmware trusts, so with \
-             Secure Boot on the PC would refuse to start the installer. Turn Secure Boot off in \
-             your firmware settings, then run this again. You can turn it back on after CrownOS \
-             is installed.",
+            "This installer has no verified Secure Boot path for your device. Check the firmware settings and the installation guide for this model.",
         )
     })
 }
@@ -83,25 +101,26 @@ fn host_identifier(host: &Partition) -> Option<Finding> {
 
 fn encryption(host: HostOs, encryption: Encryption) -> Option<Finding> {
     match (host, encryption) {
+        (_, Encryption::Unknown) => Some(Finding::new(
+            Severity::Blocker,
+            "Drive encryption could not be checked",
+            "Verify the system drive encryption status and try again.",
+        )),
         (_, Encryption::None) | (HostOs::Linux, Encryption::Available) => None,
         (HostOs::Windows, Encryption::Active) => Some(Finding::new(
             Severity::Blocker,
             "BitLocker is protecting this drive",
-            "A new firmware boot entry changes what BitLocker measures, so Windows would ask for \
-             your 48-digit recovery key on its next start. Open \"Manage BitLocker\", choose \
-             \"Suspend protection\", then run this again. Windows re-enables it by itself.",
+            "A firmware change can require the BitLocker recovery key. Verify that you can recover this drive before you consider Suspend protection. Check protection again after installation.",
         )),
         (HostOs::Windows, Encryption::Available) => Some(Finding::new(
             Severity::Note,
             "BitLocker is available but not currently protecting this drive",
-            "Nothing to do. If you turn BitLocker on later, do it after CrownOS is installed so \
-             it seals against the final boot configuration.",
+            "If you suspended protection, check the BitLocker settings again after installation.",
         )),
         (HostOs::Linux, Encryption::Active) => Some(Finding::new(
             Severity::Blocker,
             "The system is installed on an encrypted (LUKS) volume",
-            "An encrypted root filesystem cannot be shrunk while it is running. Free up \
-             unencrypted space with a live USB and a partition editor instead.",
+            "The migration assistant cannot prepare this encrypted root. Use supported recovery or installation media.",
         )),
     }
 }
@@ -114,15 +133,13 @@ fn shrink_support(support: &ShrinkSupport) -> Option<Finding> {
         Severity::Blocker,
         "The system partition cannot be shrunk while it is running",
         format!(
-            "The running system is installed on {filesystem}, which cannot be made smaller while \
-             mounted. Btrfs can; for other filesystems, shrink the partition from a live USB with \
-             a partition editor and run this again."
+            "This assistant cannot resize {filesystem} while it is mounted. Supply sufficient unallocated space before you continue.",
         ),
     ))
 }
 
 fn memory(total_ram_bytes: u64) -> Option<Finding> {
-    (total_ram_bytes > 0 && total_ram_bytes < MIN_RAM_BYTES).then(|| {
+    (total_ram_bytes < MIN_RAM_BYTES).then(|| {
         Finding::new(
             Severity::Blocker,
             "This PC does not have enough memory",
@@ -142,9 +159,7 @@ fn esp_size(esp: &Partition) -> Option<Finding> {
             Severity::Warning,
             "This PC's EFI partition is small",
             format!(
-                "CrownOS shares the {} EFI partition with the current system. There is room for \
-                 CrownOS to boot, but keeping more than one or two Linux kernels installed at a \
-                 time may not fit.",
+                "The existing EFI partition is {}. The installer may need a temporary FAT32 partition.",
                 format_bytes(esp.size),
             ),
         )
@@ -196,6 +211,29 @@ mod tests {
         });
         let blocker = blocker_titled(&report, "Secure Boot").expect("names Secure Boot");
         assert!(blocker.detail.contains("firmware settings"));
+    }
+
+    #[test]
+    fn unknown_encryption_or_secure_boot_blocks_even_without_resize() {
+        for facts in [
+            Facts {
+                secure_boot: SecureBoot::Unknown,
+                ..Facts::healthy(HostOs::Linux)
+            },
+            Facts {
+                encryption: Encryption::Unknown,
+                ..Facts::healthy(HostOs::Windows)
+            },
+        ] {
+            let report = evaluate_with_space(
+                &gpt_disk(),
+                &host_partition(400 * GIB),
+                Some(&esp(512 * MIB)),
+                &facts,
+                true,
+            );
+            assert!(report.is_blocked());
+        }
     }
 
     #[test]
@@ -279,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn too_little_memory_blocks_but_an_unreadable_figure_does_not() {
+    fn insufficient_or_unknown_memory_blocks() {
         let low = Facts {
             total_ram_bytes: 2 * GIB,
             ..Facts::healthy(HostOs::Windows)
@@ -289,7 +327,7 @@ mod tests {
             total_ram_bytes: 0,
             ..Facts::healthy(HostOs::Windows)
         };
-        assert!(!report_for(unknown).is_blocked());
+        assert!(report_for(unknown).is_blocked());
     }
 
     #[test]

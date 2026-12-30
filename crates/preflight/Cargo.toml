@@ -4,5 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+install-preflight.workspace = true
 migration-util.workspace = true
 migration-disk.workspace = true

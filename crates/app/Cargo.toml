@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+install-plan.workspace = true
+install-preflight.workspace = true
+install-recovery.workspace = true
 migration-util.workspace = true
 migration-disk.workspace = true
 migration-oobe.workspace = true
@@ -14,3 +17,8 @@ migration-platform.workspace = true
 migration-nvram.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+efivar.workspace = true
+sha2.workspace = true

@@ -1,6 +1,4 @@
-//! Volumes reached through a temporary drive letter: the ESP via `mountvol /S` (which asks
-//! Windows for *the* system partition, so the wrong one cannot be mounted) and the staging
-//! partition via its access path.
+//! Temporary access to the EFI partition and a dedicated FAT32 volume.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +27,7 @@ pub struct DriveVolume {
 impl DriveVolume {
     pub fn mount_esp() -> Result<Self> {
         let letter = free_letter()?;
-        run(hidden("mountvol").arg(format!("{letter}:")).arg("/S")).with_context(|| {
+        run(hidden("mountvol.exe")?.arg(format!("{letter}:")).arg("/S")).with_context(|| {
             format!("could not mount this PC's EFI system partition on {letter}:")
         })?;
         let volume = Self::new(letter, Detach::MountVol);
@@ -52,14 +50,25 @@ impl DriveVolume {
         }
     }
 
+    pub fn verify(&self, expected: &migration_disk::Partition) -> Result<()> {
+        let part = powershell::run_json::<wire::RawPartition>(&wire::mounted_partition_script(
+            self.letter,
+        ))?;
+        ensure!(
+            migration_disk::Partition::from(part) == *expected,
+            "The mounted EFI or staging volume is on a different partition."
+        );
+        Ok(())
+    }
+
     fn detach(&mut self) -> Result<()> {
         let letter = self.letter;
         match self.detach.take() {
             None => Ok(()),
-            Some(Detach::MountVol) => run(hidden("mountvol").arg(format!("{letter}:")).arg("/D"))
-                .with_context(|| {
-                    format!("could not unmount the EFI system partition from {letter}:")
-                }),
+            Some(Detach::MountVol) => run(hidden("mountvol.exe")?
+                .arg(format!("{letter}:"))
+                .arg("/D"))
+            .with_context(|| format!("could not unmount the EFI system partition from {letter}:")),
             Some(Detach::AccessPath { disk, partition }) => {
                 powershell::run(&wire::remove_access_path_script(disk, partition, letter))
                     .map(drop)

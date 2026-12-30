@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use efivar::VarManager;
-use migration_disk::{Disk, DiskId, HostDisk, Partition, ShrinkPlan, SupportedSize};
+use migration_disk::{Disk, HostDisk, Partition, ShrinkPlan, SupportedSize};
 use migration_preflight::Facts;
 
 pub use migration_preflight::HostOs;
@@ -28,6 +28,7 @@ pub trait Platform {
     /// The running system's display name, e.g. `Windows` or `Fedora Linux`.
     fn os_name() -> Cow<'static, str>;
     fn require_elevation() -> Result<()>;
+    fn journal_path() -> Result<std::path::PathBuf>;
     /// Elevation can strip the desktop session; this reconnects to the invoking user's.
     /// Must run before any other thread starts.
     fn adopt_invoking_desktop() {}
@@ -39,6 +40,7 @@ pub trait Platform {
     fn supported_size(disk: &Disk, host: &Partition) -> Result<SupportedSize>;
     fn facts(disk: &Disk, host: &Partition) -> Result<Facts>;
     fn free_space(path: &Path) -> Result<u64>;
+    fn check_helpers(resize: bool, dedicated: bool) -> Result<()>;
 
     /// Shrinks the system filesystem and partition to `plan.new_size`; callers re-read the
     /// table to verify.
@@ -48,7 +50,7 @@ pub trait Platform {
     fn mount_image(image: &Path) -> Result<Self::Volume>;
     /// Creates, formats (FAT32) and mounts a staging partition at exactly `offset`/`size`.
     fn create_staging(disk: &Disk, offset: u64, size: u64) -> Result<(Partition, Self::Volume)>;
-    fn delete_partition(disk: &DiskId, number: u32) -> Result<()>;
+    fn delete_partition(disk: &Disk, partition: &Partition) -> Result<()>;
 
     /// Asks for a normal restart; applications are not force-closed.
     fn restart() -> Result<()>;

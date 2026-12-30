@@ -6,14 +6,10 @@
       version="0.1.0.0"
       processorArchitecture="*"/>
 
-  <!--
-    requireAdministrator, not highestAvailable: a standard user must be refused
-    before any work starts, not at the first partition call.
-  -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>

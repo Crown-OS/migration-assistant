@@ -4,16 +4,20 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-migration-platform.workspace = true
 migration-util.workspace = true
 migration-disk.workspace = true
 migration-preflight.workspace = true
-migration-staging.workspace = true
-anyhow.workspace = true
-efivar.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true
+anyhow.workspace = true
+efivar.workspace = true
+migration-platform.workspace = true
+migration-staging.workspace = true
 rustix.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+serde_json.workspace = true

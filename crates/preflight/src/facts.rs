@@ -22,6 +22,7 @@ pub enum SecureBoot {
     Enabled,
     Disabled,
     Unsupported,
+    Unknown,
 }
 
 /// Full-disk encryption of the system volume: BitLocker on Windows, LUKS on Linux.
@@ -32,6 +33,7 @@ pub enum Encryption {
     #[cfg_attr(not(windows), allow(dead_code))]
     Available,
     Active,
+    Unknown,
 }
 
 /// Whether the running system can shrink its own filesystem while mounted.
@@ -50,7 +52,7 @@ pub struct Facts {
     pub secure_boot: SecureBoot,
     pub encryption: Encryption,
     pub shrink_support: ShrinkSupport,
-    /// Zero when it could not be read; never treated as "no memory".
+    /// A missing reading is zero and blocks staging.
     pub total_ram_bytes: u64,
 }
 

@@ -1,4 +1,4 @@
-//! The three payload files and their paths in an extracted ISO and on the staging medium.
+//! Live payload files and their paths in an extracted ISO and on the staging medium.
 
 use std::path::PathBuf;
 
@@ -15,16 +15,20 @@ pub enum PayloadFile {
     Kernel,
     Initramfs,
     RootImage,
+    ArmKernel,
+    ArmRootImage,
 }
 
 impl PayloadFile {
+    pub const ARM: [Self; 2] = [Self::ArmKernel, Self::ArmRootImage];
     pub const ALL: [Self; 3] = [Self::Kernel, Self::Initramfs, Self::RootImage];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Kernel => "vmlinuz-linux",
             Self::Initramfs => "initramfs-linux.img",
-            Self::RootImage => "airootfs.sfs",
+            Self::RootImage | Self::ArmRootImage => "airootfs.sfs",
+            Self::ArmKernel => "crownos.efi",
         }
     }
 
@@ -36,6 +40,8 @@ impl PayloadFile {
                 PathBuf::from("crownos/boot/x86_64").join(format!("initramfs-{kernel}.img"))
             }
             Self::RootImage => PathBuf::from("crownos/x86_64/airootfs.sfs"),
+            Self::ArmKernel => PathBuf::from("crownos/boot/aarch64/crownos.efi"),
+            Self::ArmRootImage => PathBuf::from("crownos/aarch64/airootfs.sfs"),
         }
     }
 
@@ -46,6 +52,8 @@ impl PayloadFile {
             Self::Kernel => "EFI/ArchStage/boot/x86_64/vmlinuz-linux",
             Self::Initramfs => "EFI/ArchStage/boot/x86_64/initramfs-linux.img",
             Self::RootImage => "EFI/ArchStage/x86_64/airootfs.sfs",
+            Self::ArmKernel => "EFI/ArchStage/boot/aarch64/crownos.efi",
+            Self::ArmRootImage => "EFI/ArchStage/aarch64/airootfs.sfs",
         }
     }
 

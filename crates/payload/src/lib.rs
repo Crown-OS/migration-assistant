@@ -4,6 +4,7 @@ mod copy;
 mod file;
 mod size;
 mod source;
+mod verified;
 
 pub use copy::{stage, write_oobe};
 pub use file::{BASE_DIR, OOBE_PATH, PayloadFile};

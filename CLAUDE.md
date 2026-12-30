@@ -1,62 +1,21 @@
-# migration-assistant
+# Migration Assistant
 
-**Migration Assistant** is the first half of a two-stage CrownOS installer. It runs
-**on the user's current system — Windows or Linux** — makes room on the disk, stages an
-Arch live environment, and writes a one-shot UEFI boot entry so the *next restart* runs
-the real installer natively.
+Read [README.md](README.md) for launch requirements, user actions and recovery. The native CrownUI wizard starts in `src/main.rs`. The first process uses the desktop user's permissions. The authorized Windows or Linux process verifies a private copy of the selected payload before it offers any disk changes. On macOS the wizard launches the native CrownOS Installer.
 
-It never writes a Linux filesystem. That is the entire point.
+## Order of operations
 
-## Why the architecture is shaped this way
+1. `crates/distribution` selects a signed release for the native host and model. Online and offline input must pass the same checks.
+2. `src/stage.rs` runs the authorized survey and builds the reviewed plan. Prefer unallocated space. Shrink only supported filesystems.
+3. `crates/app` repeats the checks when the user selects **Prepare installation**. It creates the recovery record before a resize or a write to the staging medium. A pending file blocks a new run.
+4. `crates/payload` checks the x86-64 EFI kernel and separate initramfs or the AArch64 unified kernel image. Both use an architecture-specific SquashFS path. Copy the files and the shared v2 handoff into `EFI/ArchStage`. Check the hashes on the destination and detach the volume.
+5. `crates/nvram` checks the firmware slot and saves the intended entry number before writing it. Verify the entire entry before setting `BootNext`. Never overwrite an existing one-time request. Leave the staging medium in place if a firmware write has an uncertain result.
+6. The user chooses when to restart. The live installer validates the handoff against the actual machine, then asks for confirmation again.
 
-The naive dual-boot installer shrinks the host partition, creates an ext4 partition and
-unpacks a root filesystem into it with a hand-rolled ext4 writer — a filesystem writer
-whose bugs are silent and whose failures are unrecoverable.
-
-Instead this program is a **stager**. It does only what the running OS is already good at
-(resizing its own volume, copying files to a FAT partition, writing firmware variables)
-and hands everything else to a real Linux kernel. The handoff is a single NVRAM variable.
-
-## The flow
-
-```
-        ┌──────── Windows or Linux ─────────┐   reboot   ┌──── Linux ────┐
-preflight → shrink → stage payload → NVRAM ─┼──────────►│ crownos-      │
-                                            │  BootNext  │ installer     │
-        └───────────────────────────────────┘            └───────────────┘
-```
-
-1. **Preflight** (`migration-preflight`) — refuse early if the machine cannot do this.
-2. **Shrink** (`Platform::shrink`) — ask the OS what is possible, clamp, then resize.
-3. **Stage** (`migration-staging`, `migration-payload`) — put `vmlinuz`, `initramfs`, `airootfs.sfs` and
-   `oobe.json` somewhere the firmware can read.
-4. **NVRAM** (`migration-nvram`) — create `Boot####`, verify it, set `BootNext`.
-5. **Reboot** — the user is asked; nothing forces it.
-
-### Step ordering is a safety property, not an accident
-
-Steps are ordered by *how bad it is to stop after them*. The NVRAM write is **last**, so
-until it happens the machine still boots exactly as before and every earlier failure is
-recoverable by doing nothing. The staging medium is released (flushed/unmounted) *before*
-the boot entry is written.
-
-`Rollback` (`crates/app/src/rollback.rs`) deletes the staging partition. It deliberately does **not**
-grow the host partition back — a second resize of a just-resized volume risks a filesystem
-to reclaim space that costs nothing to leave unallocated. A boot entry that fails
-verification removes itself inside `nvram::install`.
+`Rollback` can delete only a verified temporary partition from this attempt. It must identify the disk and the partition again. Never grow a host partition or repeat a firmware change automatically.
 
 ## Platforms
 
-Everything that touches the OS is behind the `Platform` trait in `migration-platform`
-(`crates/platform`, with `Volume` as an associated type). The two backends are separate
-crates, `migration-platform-windows` (`pub struct Windows`) and `migration-platform-linux`
-(`pub struct Linux`). No library names a backend: `app`, `nvram` and `ui` are generic over
-`P: Platform` (`survey::<P>`, `execute::<P>`, `Rollback::run::<P>`, `nvram::open::<P>`,
-`migration_ui::run::<P>`). Only the binary (`src/main.rs`) picks one, as `type Host`, by
-`cfg(target_os = "linux")` / `cfg(windows)`, and refuses other targets with
-`compile_error!`. Each backend has a pure `wire.rs` (script builders, JSON/tool-output
-parsing) that compiles on **every** host, so both wire formats are tested wherever
-`cargo test` runs.
+The `Platform` and `Volume` traits isolate the two UEFI backends. The parser tests for both hosts run on any platform.
 
 | | Windows (`crates/platform-windows`) | Linux (`crates/platform-linux`) |
 |---|---|---|
@@ -65,36 +24,14 @@ parsing) that compiles on **every** host, so both wire formats are tested wherev
 | shrink | `Get-PartitionSupportedSize` + `Resize-Partition` (NTFS) | **btrfs only**: `min-dev-size`, `btrfs filesystem resize`, `sfdisk -N`, `partx --update` |
 | staging partition | `New-Partition` + `Format-Volume` | `sfdisk --append`, `partx --add`, `mkfs.fat -F 32` |
 | mounting | `mountvol X: /S`, drive-letter access paths | existing mount via `findmnt`, else `mount(2)` under `/run/migration-assistant` |
-| `.iso` payload argument | refused: mount it in Explorer, pass the drive | `mount -o ro,loop` under `/run/migration-assistant/image` |
 | firmware vars | efivar (Win32 backend) | efivar (efivarfs) |
 | encryption gate | BitLocker (TPM measurements) | LUKS (cannot shrink a mounted encrypted root) |
 
-Linux hosts need util-linux ≥ 2.38 (for `lsblk START`), `btrfs-progs` and `dosfstools`.
-A running root on ext4, xfs, LVM or LUKS cannot be shrunk while mounted; preflight blocks
-with `ShrinkSupport::Unsupported` and tells the user to shrink from a live USB.
+## Staging and firmware
 
-The binary's startup order is fixed: `require_elevation`, `adopt_invoking_desktop` (before
-any other thread starts), `enable_firmware_access`, then `migration_ui::run::<Host>()`.
-Any error goes to `Platform::report_fatal` and the process exits non-zero.
+A dedicated `CROWNSTAGE` volume marks the end of the selected area. Use a shared EFI partition only if it has ample room and the live installer can identify the selected area precisely. The FAT32 file limit applies to both paths.
 
-## The hard-won details
-
-These are the things that were non-obvious and are easy to regress.
-
-### The ESP is too small (`crates/staging`)
-
-A Windows ESP is ~100 MB with 30–70 MB free; the payload is ~1.1 GB (the *initramfs alone*
-is ~110 MB). So:
-
-- **ESP staging** is the opportunistic path, used only when the ESP has room.
-- **A dedicated FAT32 `CROWNSTAGE` partition**, carved from the space just freed, is the
-  common path.
-
-`StagingPlan::decide` chooses, and it is pure so every branch is tested. The partition sits
-at the **end** of the freed region: root then lands adjacent to the host partition, and
-reclaiming staging later gives space back next to root.
-
-### `AdjustTokenPrivileges` lies (`crates/platform-windows/src/privilege.rs`)
+### Verify the result of `AdjustTokenPrivileges` (`crates/platform-windows/src/privilege.rs`)
 
 It returns `TRUE` even when it assigned nothing; the only signal is
 `GetLastError() == ERROR_NOT_ALL_ASSIGNED`. `efivar` neither checks this nor avoids
@@ -120,7 +57,7 @@ Getting the unit wrong describes a partition far off the disk, and firmware reje
 silently.
 
 The preferred path reuses a node the firmware itself wrote: any existing `Boot####` whose
-node has the **same partition GUID** as the partition holding the kernel (Windows Boot
+node has the **same partition GUID, start, length and number** as the partition holding the kernel (Windows Boot
 Manager, GRUB, systemd-boot all point at the ESP). A freshly created staging partition has
 no such entry, so its node is synthesized. Never reuse the ESP's node for a kernel staged
 on another partition.
@@ -158,11 +95,11 @@ workspace (`exclude = ["legacy"]`) and is never built or edited.
 
 | path | package | responsibility |
 |---|---|---|
-| `src/main.rs` | `migration-assistant` | elevation gate, picks the backend, hands off to `migration-ui` |
-| `build.rs`, `res/` | `migration-assistant` | `migration-assistant.rc` + `.manifest` (requireAdministrator), optional |
+| `src/main.rs` | `migration-assistant` | native CrownUI wizard, backend selection and startup checks |
+| `build.rs`, `res/` | `migration-assistant` | `migration-assistant.rc` + `.manifest` (asInvoker), optional |
 | `crates/util` | `migration-util` | pure helpers: byte formatting/alignment, paths, text (`truncate`, `sentence_case`), UTF-16, PowerShell text, GUID parsing; `APP_NAME` |
 | `crates/disk` | `migration-disk` | disk/partition model, `DiskId`, `ShrinkPlan` |
-| `crates/oobe` | `migration-oobe` | the handoff schema — **mirrored in `crownos-installer`** |
+| `crates/oobe` | `migration-oobe` | re-export of the shared `install-handoff` schema |
 | `crates/payload` | `migration-payload` | payload files and paths, find/verify, copy with progress, FAT32 sizing constants |
 | `crates/staging` | `migration-staging` | ESP-vs-partition decision |
 | `crates/preflight` | `migration-preflight` | `HostOs`, facts → findings (UEFI / Secure Boot / GPT / encryption / shrinkability / RAM) |
@@ -175,6 +112,10 @@ workspace (`exclude = ["legacy"]`) and is never built or edited.
 | `crates/widgets` | `migration-widgets` | the `MA/*` Figma components and the wizard chrome (frame, page, footer, glow) |
 | `crates/partition-editor` | `migration-partition-editor` | the drag-to-resize partition bar (Iced canvas) |
 | `crates/ui` | `migration-ui` | wizard state, update/view, one module per screen, footer, install thread, `run`, Figma scenarios |
+
+### Previous Iced UI for regression tests
+
+The remaining Iced crates exercise the older design. The shipping application uses `src/wizard/` and `src/stage.rs`.
 
 ### The partition editor (`crates/partition-editor`)
 
@@ -193,7 +134,7 @@ renders headless through `iced_test` and samples pixels; set
 `MIGRATION_ASSISTANT_RENDER_DIR` to also save that frame as a PNG. The `*_renders` snapshot
 tests write the four Figma splits to `target/snapshots/partition-editor/`.
 
-## The user interface
+## Iced regression fixtures
 
 Iced 0.14 on the wgpu renderer (tiny-skia as fallback). `migration_ui::run::<P>()` builds
 the `iced::application`, surveys the machine in `boot` before the first frame, and opens a
@@ -247,69 +188,20 @@ consumers, which is why a parameter can look unused from inside any one repo:
 | `archisodevice` | archiso initramfs hook | `/dev/disk/by-partuuid/…` of the staging medium |
 | `copytoram=y` | archiso initramfs hook | squashfs into RAM, so staging can be reclaimed |
 | `cow_spacesize` | archiso initramfs hook | writable overlay; the default is too small for `pacstrap` |
-| `initrd=` | the kernel's **EFI stub** | backslashed — resolved by firmware, not Linux |
+| `initrd=` | the kernel's **EFI stub** | x86-64 only. The ARM unified kernel includes its initramfs |
 | `crownos.stage=1` | `crownos-installer` | a staged handoff, not a hand-booted ISO |
 | `crownos.stage_partuuid` | `crownos-installer` | find the payload after `copytoram` unmounts `bootmnt` |
 | `crownos.oobe` | `crownos-installer` | payload path *relative to the staging medium* |
 | `oobe_file` | `crownos-installer` | absolute path; valid only while `bootmnt` exists |
-| `auto_install` | `crownos-installer` | skip the on-Linux confirmation |
+| `auto_install` | `crownos-installer` | always false for the staged installation |
 
 If you add a parameter the Linux side must read, add it to
 `crownos-installer/src/cmdline.rs` in the same change.
 
 ## The oobe.json contract
 
-`crates/oobe/src/lib.rs` is **duplicated** in `crownos-installer/src/oobe.rs`; `crates/oobe/tests/oobe_mirror.rs`
-diffs their declarations. `SwapPlan` carries `#[rustfmt::skip]` to keep its declaration
-lines identical to the mirror. **Change the schema in both places and update both golden
-tests.**
+Edit `../crownos-install-common/crates/install-handoff` for schema changes. Both programs use this crate. New handoffs use version 2 with `host_os`, `platform`, `release_version`, `host_partuuid`, `host_disk_number` and `keep_host`. Version 1 fixtures protect legacy decoding. Do not put credentials on the staging medium.
 
-The field names `windows_partuuid`, `windows_disk_number` and `keep_windows` predate Linux
-hosts; they carry the *host* system partition whichever OS it is. Renaming them is a schema
-change for both repos.
+## Testing
 
-- **No credentials, ever.** The payload lands on FAT32, readable by any OS on the machine.
-- **Newer schemas are refused, older accepted.**
-
-## Building and testing
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings   # Windows backend, from Linux
-cargo test --workspace --no-fail-fast
-cargo build                                                             # cargo build --release on the target OS
-cargo run -p migration-ui --example design_states -- target/design-states
-```
-
-`cargo test` runs all pure logic on any host, including both backends' wire parsing.
-`clippy --target x86_64-pc-windows-gnu` needs no MinGW linker.
-
-The `design_states` example renders every Figma scenario in `migration_ui::scenarios` to
-`<out-dir>/<frame>-<renderer>.png` (e.g. `diskspace-custom-size-wgpu.png`). Compare them
-with the frames on Figma page `135:250` after any UI change.
-
-`cargo run` as an unprivileged user exits non-zero with the elevation message and opens
-no window.
-
-**Accepted failure:** `crates/oobe/tests/oobe_mirror.rs`
-(`the_schema_mirror_has_not_drifted`) fails while `crownos-installer/src/oobe.rs` has
-drifted from `crates/oobe/src/lib.rs`; it skips when the sibling checkout is absent. To
-reconcile, read the "Only in …" lists the failure prints, change the schema in both repos
-so their declarations match, bump `SCHEMA_VERSION` if the change is not backward
-compatible, and update the golden tests on both sides (`the_json_shape_is_pinned` here).
-
-### What is not tested
-
-Everything that touches real hardware: resizing, partition creation, mounting and firmware
-writes. Those need a VM with UEFI firmware and a disk you are willing to lose. **Use a VM
-with a snapshot.**
-
-## Deliberate non-goals
-
-- **No downloading.** `crates/payload/src/source.rs` finds a payload locally; an unverified staged
-  kernel is one an attacker chose that the firmware then runs before the host OS.
-- **No MBR support.** No partition GUIDs to point a boot entry at.
-- **No Secure Boot support.** Preflight blocks and tells the user to disable it.
-- **No encrypted-volume handling.** BitLocker and LUKS are detected and blocked.
-- **No offline shrinking on Linux.** Only filesystems that shrink while mounted (btrfs).
+See [README.md](README.md) for the standard tests. Use `cargo test -p migration-app --test staging` for synthetic disk and firmware cases. The real operations require a disposable UEFI VM or approved hardware. Do not test on a user's disk.

@@ -1,12 +1,12 @@
 //! Payload sizes and the FAT32 constraints they must satisfy.
 
 use super::PayloadFile;
-use migration_util::bytes::{GIB, MIB};
+use migration_util::bytes::MIB;
 
 /// Room left on the medium above the payload for FAT32 cluster rounding.
 pub const STAGING_SLACK_BYTES: u64 = 256 * MIB;
 
-pub const FAT32_MAX_FILE_BYTES: u64 = 4 * GIB - 1;
+pub use install_preflight::FAT32_MAX_FILE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PayloadSize {
@@ -18,9 +18,9 @@ pub struct PayloadSize {
 impl PayloadSize {
     pub const fn of(&self, file: PayloadFile) -> u64 {
         match file {
-            PayloadFile::Kernel => self.kernel,
+            PayloadFile::Kernel | PayloadFile::ArmKernel => self.kernel,
             PayloadFile::Initramfs => self.initramfs,
-            PayloadFile::RootImage => self.root_image,
+            PayloadFile::RootImage | PayloadFile::ArmRootImage => self.root_image,
         }
     }
 

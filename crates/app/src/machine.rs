@@ -1,13 +1,16 @@
 //! Everything read off the machine before any decision is made.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use install_plan::Region;
+use install_recovery::Journal;
+use std::collections::HashSet;
 
 use migration_disk::{Disk, HostDisk, MIN_LINUX_BYTES, Partition, ShrinkPlan, SupportedSize};
-use migration_payload::PayloadSize;
+use migration_payload::{BASE_DIR, PayloadSize};
 use migration_platform::{Platform, Volume as _};
 use migration_preflight::Report;
 use migration_staging::partition_size;
-use migration_util::bytes::{GIB, align_up, snap};
+use migration_util::bytes::{GIB, MIB, align_down, align_up, snap};
 
 /// The editor moves in whole gigabytes; the resize is aligned anyway.
 pub const ALLOCATION_STEP_BYTES: u64 = GIB;
@@ -49,6 +52,7 @@ pub struct Machine {
     pub host: Partition,
     pub esp: Partition,
     pub supported: SupportedSize,
+    pub free_region: Option<Region>,
     pub esp_free: u64,
     pub report: Report,
     pub payload_size: PayloadSize,
@@ -56,7 +60,16 @@ pub struct Machine {
 
 impl Machine {
     pub fn max_allocation(&self) -> u64 {
-        ShrinkPlan::max_allocatable(&self.host, self.supported)
+        if let Some(region) = self.free_region {
+            region.size
+        } else if self.supported.max == 0
+            || self.supported.max < self.supported.min
+            || self.supported.min == 0
+        {
+            0
+        } else {
+            align_down(ShrinkPlan::max_allocatable(&self.host, self.supported))
+        }
     }
 
     /// Bytes of the allocation a staging partition borrows; zero when the ESP has room.
@@ -71,7 +84,22 @@ impl Machine {
     /// CrownOS's own minimum plus whatever staging borrows, so the slider never offers a size
     /// the next page rejects.
     pub fn min_allocation(&self) -> u64 {
-        MIN_LINUX_BYTES + self.staging_bytes()
+        let staging = self.staging_bytes();
+        if let Some(free) = self.free_region {
+            // Without a dedicated staging partition only a complete free region is unambiguous.
+            if staging == 0 {
+                return free.size;
+            }
+        }
+        let alignment =
+            if staging > 0 && self.free_region.is_none() && !self.host.end().is_multiple_of(MIB) {
+                MIB
+            } else {
+                0
+            };
+        MIN_LINUX_BYTES
+            .saturating_add(staging)
+            .saturating_add(alignment)
     }
 
     /// Half of what is available, clamped into range.
@@ -110,65 +138,166 @@ impl Machine {
         )
     }
 
-    /// The whole disk in order, with the system partition split as `allocation` would split it.
     pub fn disk_regions(&self, allocation: u64) -> Vec<(DiskRegion, u64)> {
-        let mut regions = Vec::with_capacity(self.partitions.len() * 2 + 3);
+        let mut regions = Vec::with_capacity(self.partitions.len() * 2 + 4);
+        let allocation = allocation.min(self.max_allocation());
+        let borrowed = self.staging_bytes().min(allocation);
+        let reserved = [
+            (DiskRegion::CrownOs, allocation - borrowed),
+            (DiskRegion::Installer, borrowed),
+        ];
         let mut cursor = 0;
-        for partition in &self.partitions {
-            if partition.offset > cursor {
-                regions.push((DiskRegion::Unallocated, partition.offset - cursor));
+        let gap = |regions: &mut Vec<_>, start: u64, end: u64| {
+            let mut from = start;
+            if let Some(region) = self
+                .free_region
+                .filter(|r| start <= r.start && r.start < end)
+            {
+                regions.push((DiskRegion::Unallocated, region.start - start));
+                regions.extend(reserved);
+                from = region.start + allocation;
             }
+            regions.push((DiskRegion::Unallocated, end.saturating_sub(from)));
+        };
+        for partition in &self.partitions {
+            gap(&mut regions, cursor, partition.offset);
             if partition.number == self.host.number {
-                let allocation = allocation.min(partition.size);
-                let borrowed = self.staging_bytes().min(allocation);
-                regions.extend([
-                    (DiskRegion::HostKeeps, partition.size - allocation),
-                    (DiskRegion::CrownOs, allocation - borrowed),
-                    (DiskRegion::Installer, borrowed),
-                ]);
+                if self.free_region.is_some() {
+                    regions.push((DiskRegion::HostKeeps, partition.size));
+                } else {
+                    regions.push((DiskRegion::HostKeeps, partition.size - allocation));
+                    regions.extend(reserved);
+                }
             } else if partition.is_esp() {
                 regions.push((DiskRegion::Esp, partition.size));
             } else {
                 regions.push((DiskRegion::OtherPartition, partition.size));
             }
-            cursor = cursor.max(partition.end());
+            cursor = partition.end();
         }
-        regions.push((
-            DiskRegion::Unallocated,
-            self.disk.size.saturating_sub(cursor),
-        ));
+        gap(&mut regions, cursor, self.disk.size);
         regions.retain(|(_, bytes)| *bytes > 0);
         regions
     }
 }
 
 pub fn survey<P: Platform>(payload_size: PayloadSize) -> Result<Machine> {
+    P::require_elevation()?;
+    Journal::check_available(&P::journal_path()?)?;
+    let layout = P::locate_host()?;
+    let largest = largest_gap(&layout)?;
     let HostDisk {
         disk,
         partitions,
         host,
         esp,
-    } = P::locate_host()?;
-    let supported = P::supported_size(&disk, &host)?;
+    } = layout;
     let facts = P::facts(&disk, &host)?;
-    let report = migration_preflight::evaluate(&disk, &host, Some(&esp), &facts);
-    let esp_free = esp_free_space::<P>(&esp)?;
+    let required = [payload_size.kernel, payload_size.root_image]
+        .into_iter()
+        .chain((payload_size.initramfs > 0).then_some(payload_size.initramfs));
+    install_preflight::check_payload(required, facts.total_ram_bytes)?;
+    let candidate = largest.filter(|region| region.size >= MIN_LINUX_BYTES);
+    let initial = migration_preflight::evaluate_with_space(
+        &disk,
+        &host,
+        Some(&esp),
+        &facts,
+        candidate.is_some(),
+    );
+    let measured = if initial.is_blocked() {
+        0
+    } else {
+        esp_free_space::<P>(&esp)?
+    };
+    let enough_for_stage = MIN_LINUX_BYTES.saturating_add(partition_size(payload_size));
+    let free_region = candidate
+        .filter(|region| region.size >= enough_for_stage || measured >= payload_size.required());
+    let report = migration_preflight::evaluate_with_space(
+        &disk,
+        &host,
+        Some(&esp),
+        &facts,
+        free_region.is_some(),
+    );
+    let supported = if free_region.is_some() || report.is_blocked() {
+        SupportedSize {
+            min: host.size,
+            max: 0,
+        }
+    } else {
+        P::supported_size(&disk, &host)?
+    };
+    // A dedicated stage marks the exact end of the approved area for the live installer.
+    let dedicated = match free_region {
+        Some(region) => region.size >= enough_for_stage,
+        None => migration_disk::gap_after(&partitions, &host, disk.size) > MIB,
+    };
+    let esp_free = if dedicated { 0 } else { measured };
     Ok(Machine {
         disk,
         partitions,
         host,
         esp,
         supported,
+        free_region,
         esp_free,
         report,
         payload_size,
     })
 }
 
+pub(crate) fn largest_gap(layout: &HostDisk) -> Result<Option<Region>> {
+    let HostDisk {
+        disk,
+        host,
+        esp,
+        partitions,
+    } = layout;
+    let mut ids = HashSet::new();
+    let mut numbers = HashSet::new();
+    ensure!(
+        disk.guid.is_some_and(|id| !id.is_nil())
+            && partitions.contains(host)
+            && partitions.contains(esp)
+            && !host.is_esp()
+            && esp.is_esp()
+            && partitions.iter().filter(|p| p.is_esp()).count() == 1,
+        "Cannot identify the system disk, host and a single EFI partition."
+    );
+    for part in partitions {
+        ensure!(
+            part.number > 0
+                && numbers.insert(part.number)
+                && part.type_guid.is_some_and(|id| !id.is_nil())
+                && part
+                    .partuuid
+                    .is_some_and(|id| !id.is_nil() && ids.insert(id)),
+            "The system disk has duplicate or missing GPT identifiers."
+        );
+    }
+    Ok(Region::largest_gap(
+        disk.size,
+        disk.logical_sector_size,
+        partitions.iter().map(|p| Region {
+            start: p.offset,
+            size: p.size,
+        }),
+    )?)
+}
+
 /// Mounted only for the measurement; it is mounted again for the real work.
 fn esp_free_space<P: Platform>(esp: &Partition) -> Result<u64> {
     let volume = P::mount_esp(esp)?;
     let free = P::free_space(volume.root())?;
+    ensure!(
+        free <= esp.size,
+        "The EFI volume reports more space than its partition contains."
+    );
+    ensure!(
+        !volume.root().join(BASE_DIR).try_exists()?,
+        "An earlier CrownOS installation is present on the EFI partition. Check its state before continuing."
+    );
     volume.release()?;
     Ok(free)
 }
@@ -180,7 +309,6 @@ pub mod fixtures {
     use migration_payload::fixtures::archiso;
     use migration_platform::HostOs;
     use migration_preflight::Facts;
-    use migration_util::bytes::MIB;
 
     pub fn machine(esp_free: u64, host_size: u64, size_min: u64) -> Machine {
         machine_with(
@@ -203,6 +331,7 @@ pub mod fixtures {
                 min: size_min,
                 max: host_size,
             },
+            free_region: None,
             esp_free,
             payload_size: archiso(),
         }

@@ -5,7 +5,6 @@ use iced::widget::column;
 use migration_theme::TextStyle;
 use migration_theme::palette::MUTED;
 use migration_theme::spacing::BODY_GAP_TIGHT;
-use migration_util::APP_NAME;
 use migration_util::text::sentence_case;
 use migration_widgets::chrome::page;
 use migration_widgets::{Tone, callout};
@@ -30,15 +29,12 @@ pub fn view<P>(state: &AppState<P>) -> Element<'_, Message> {
         });
     page(
         "CrownOS could not be set up",
-        format!("{os} has not been changed in any way that stops it starting."),
+        format!("Check {os} and the boot settings before you try again."),
         column![callout(Tone::Danger, "What went wrong").body(what_went_wrong)]
             .push(undone)
             .push(
                 TextStyle::Body
-                    .text(format!(
-                        "{os} still starts normally. Any space already freed stays unused. Reclaim \
-                         it with a partition editor, or run {APP_NAME} again."
-                    ))
+                    .text("Keep the recovery record and check any changes to the disk. Leave free space and temporary partitions in place until you verify the boot settings.")
                     .color(MUTED),
             )
             .spacing(BODY_GAP_TIGHT),

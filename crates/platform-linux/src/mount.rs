@@ -44,7 +44,7 @@ impl Mount {
             device,
             &root,
             FAT_FILESYSTEM,
-            MountFlags::NOATIME,
+            MountFlags::NOATIME | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOSUID,
             None::<&CStr>,
         )
         .with_context(|| format!("could not mount {} on {}", device.display(), root.display()))?;
@@ -79,8 +79,9 @@ impl Mount {
 }
 
 fn mount_point(name: &str) -> Result<PathBuf> {
-    let root = Path::new(MOUNT_ROOT).join(name);
-    fs::create_dir_all(&root).with_context(|| format!("could not create {}", root.display()))?;
+    fs::create_dir_all(MOUNT_ROOT)?;
+    let root = Path::new(MOUNT_ROOT).join(format!("{name}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).with_context(|| format!("could not create {}", root.display()))?;
     Ok(root)
 }
 

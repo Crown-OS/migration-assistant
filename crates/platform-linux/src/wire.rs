@@ -15,7 +15,7 @@ use migration_util::serde_uuid;
 pub const SYSFS_SECTOR_BYTES: u64 = 512;
 
 pub const LSBLK_COLUMNS: &str =
-    "NAME,PATH,TYPE,SIZE,START,PARTN,PARTUUID,PARTTYPE,PTTYPE,PTUUID,LOG-SEC,FSTYPE";
+    "NAME,PATH,TYPE,SIZE,START,PARTN,PARTUUID,PARTTYPE,PTTYPE,PTUUID,LOG-SEC,FSTYPE,RO";
 
 const ONLINE_SHRINKABLE_FILESYSTEM: &str = "btrfs";
 const WAYLAND_SOCKET_PREFIX: &str = "wayland-";
@@ -38,6 +38,8 @@ pub struct BlockDevice {
     #[serde(default, deserialize_with = "serde_uuid::lenient")]
     pub parttype: Option<Uuid>,
     pub pttype: Option<String>,
+    pub fstype: Option<String>,
+    pub ro: Option<bool>,
     #[serde(default, deserialize_with = "serde_uuid::lenient")]
     pub ptuuid: Option<Uuid>,
     #[serde(rename = "log-sec")]
@@ -50,7 +52,7 @@ impl BlockDevice {
     pub fn to_partition(&self) -> Option<Partition> {
         (self.kind == "part").then_some(Partition {
             number: self.partn?,
-            offset: self.start? * SYSFS_SECTOR_BYTES,
+            offset: self.start?.checked_mul(SYSFS_SECTOR_BYTES)?,
             size: self.size,
             partuuid: self.partuuid,
             type_guid: self.parttype,
@@ -58,14 +60,14 @@ impl BlockDevice {
     }
 
     /// The partitions of a whole-disk device, in on-disk order.
-    pub fn partitions(&self) -> Vec<Partition> {
+    pub fn partitions(&self) -> Option<Vec<Partition>> {
         let mut partitions: Vec<_> = self
             .children
             .iter()
-            .filter_map(Self::to_partition)
-            .collect();
+            .map(Self::to_partition)
+            .collect::<Option<_>>()?;
         partitions.sort_by_key(|partition| partition.offset);
-        partitions
+        Some(partitions)
     }
 
     pub fn child_numbered(&self, number: u32) -> Option<&Self> {
@@ -90,6 +92,14 @@ impl RootStack {
             device.children.first()
         })
         .collect();
+        if ancestors.blockdevices.len() != 1
+            || chain.iter().any(|node| {
+                node.children.len() > 1
+                    || !matches!(node.kind.as_str(), "disk" | "part" | "crypt" | "lvm")
+            })
+        {
+            return None;
+        }
         let of_kind = |kind: &str| chain.iter().find(|device| device.kind == kind);
         Some(Self {
             partition: of_kind("part")?.path.clone(),
@@ -142,12 +152,40 @@ pub fn os_name(os_release: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+pub fn mounted_esp(output: &str) -> Option<PathBuf> {
+    let mut fields = output.split_whitespace();
+    let target = PathBuf::from(fields.next()?);
+    (target.is_absolute()
+        && fields.next()? == "/"
+        && fields.next()? == "vfat"
+        && fields.next().is_none())
+    .then_some(target)
+}
+
+pub fn single_device_btrfs(output: &str) -> bool {
+    let one = output.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("Total")
+            && fields.next() == Some("devices")
+            && fields.next() == Some("1")
+    });
+    let mut devices = output
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("devid "));
+    one && devices
+        .next()
+        .is_some_and(|line| line.split_whitespace().nth(1) == Some("1"))
+        && devices.next().is_none()
+        && !output.contains("missing")
+}
+
 /// An efivarfs file is a 4-byte attribute header followed by the value.
 pub fn secure_boot(efivar: Option<&[u8]>) -> SecureBoot {
     match efivar.and_then(|bytes| bytes.get(4)) {
         Some(1) => SecureBoot::Enabled,
-        Some(_) => SecureBoot::Disabled,
-        None => SecureBoot::Unsupported,
+        Some(0) => SecureBoot::Disabled,
+        _ => SecureBoot::Unknown,
     }
 }
 
@@ -207,7 +245,9 @@ mod tests {
     fn partitions_are_read_in_disk_order_with_byte_offsets() {
         let tree = parse(DISK_TREE);
         let disk = &tree.blockdevices[0];
-        let partitions = disk.partitions();
+        let Some(partitions) = disk.partitions() else {
+            panic!("incomplete fixture")
+        };
         assert_eq!(
             partitions.iter().map(|p| p.number).collect::<Vec<_>>(),
             [5, 6]
@@ -219,6 +259,49 @@ mod tests {
             disk.child_numbered(6).map(|d| d.path.clone()),
             Some("/dev/nvme0n1p6".into())
         );
+    }
+
+    #[test]
+    fn mounted_efi_must_be_one_fat_filesystem_root() {
+        assert_eq!(
+            mounted_esp("/boot/efi / vfat\n"),
+            Some(PathBuf::from("/boot/efi"))
+        );
+        for invalid in [
+            "",
+            "relative / vfat",
+            "/boot/efi /foo vfat",
+            "/efi / ext4",
+            "/efi / vfat\n/other / vfat",
+        ] {
+            assert!(mounted_esp(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn incomplete_partition_and_ambiguous_root_are_rejected() {
+        let mut tree = parse(DISK_TREE);
+        tree.blockdevices[0].children[0].partn = None;
+        assert!(tree.blockdevices[0].partitions().is_none());
+        let mut roots = parse(ENCRYPTED_ANCESTORS);
+        roots
+            .blockdevices
+            .extend(parse(ENCRYPTED_ANCESTORS).blockdevices);
+        assert!(RootStack::from_ancestors(&roots).is_none());
+    }
+
+    #[test]
+    fn only_a_single_device_with_the_default_btrfs_device_number_can_shrink() {
+        let good =
+            "Total devices 1 FS bytes used 123\n  devid    1 size 100 used 50 path /dev/test";
+        assert!(single_device_btrfs(good));
+        assert!(!single_device_btrfs(
+            &good.replace("devices 1", "devices 2")
+        ));
+        assert!(!single_device_btrfs(
+            &good.replace("devid    1", "devid    7")
+        ));
+        assert!(!single_device_btrfs("unknown"));
     }
 
     #[test]
@@ -312,8 +395,8 @@ mod tests {
     fn secure_boot_reads_the_byte_after_the_attribute_header() {
         assert_eq!(secure_boot(Some(&[6, 0, 0, 0, 1])), SecureBoot::Enabled);
         assert_eq!(secure_boot(Some(&[6, 0, 0, 0, 0])), SecureBoot::Disabled);
-        assert_eq!(secure_boot(Some(&[6, 0, 0, 0])), SecureBoot::Unsupported);
-        assert_eq!(secure_boot(None), SecureBoot::Unsupported);
+        assert_eq!(secure_boot(Some(&[6, 0, 0, 0])), SecureBoot::Unknown);
+        assert_eq!(secure_boot(None), SecureBoot::Unknown);
     }
 
     #[test]

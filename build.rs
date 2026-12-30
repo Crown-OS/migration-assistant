@@ -1,4 +1,4 @@
-//! Embeds `res/migration-assistant.rc`, and through it the elevation manifest, on Windows targets.
+//! Embeds `res/migration-assistant.rc`, and through it the application manifest, on Windows targets.
 //!
 //! The manifest is optional so a host without a resource compiler can still build;
 //! elevation is enforced at runtime by `Platform::require_elevation` regardless.
@@ -14,10 +14,7 @@ fn main() -> Result<(), CompilationResult> {
 
     let result = embed_resource::compile(RESOURCE_SCRIPT, embed_resource::NONE);
     if matches!(result, CompilationResult::NotAttempted(_)) {
-        println!(
-            "cargo:warning={result}; building without the elevation manifest. Start the binary \
-             from an administrator console."
-        );
+        println!("cargo:warning={result}; building without the application manifest.");
     }
     result.manifest_optional()
 }

@@ -55,8 +55,7 @@ pub fn require_elevation() -> Result<()> {
     .context("could not read the elevation state of this process")?;
     ensure!(
         elevation.TokenIsElevated != 0,
-        "{APP_NAME} has to run as an administrator: resizing a partition and writing a UEFI boot \
-         entry both need it. Right-click the program and choose \"Run as administrator\"."
+        "Open {APP_NAME} as your normal desktop user and approve the User Account Control prompt."
     );
     Ok(())
 }

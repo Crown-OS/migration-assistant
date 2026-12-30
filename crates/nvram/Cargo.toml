@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+install-platform.workspace = true
 migration-util.workspace = true
 migration-disk.workspace = true
 migration-payload.workspace = true

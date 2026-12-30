@@ -8,6 +8,20 @@ use anyhow::{Context as _, Result, bail};
 use migration_util::text::truncate;
 
 const MAX_ERROR_CHARS: usize = 300;
+const TOOL_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+pub fn required(name: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::split_paths(TOOL_PATH).any(|path| {
+        path.join(name)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }) {
+        Ok(())
+    } else {
+        bail!("Install the required system tool {name} before staging.")
+    }
+}
 
 pub fn run(command: &mut Command) -> Result<String> {
     checked(command, None)
@@ -48,6 +62,7 @@ fn checked(command: &mut Command, input: Option<&str>) -> Result<String> {
 fn spawn(command: &mut Command, input: Option<&str>) -> Result<Output> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
+        .env("PATH", TOOL_PATH)
         .env("LC_ALL", "C")
         .stdin(if input.is_some() {
             Stdio::piped()

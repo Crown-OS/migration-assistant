@@ -39,7 +39,11 @@ pub fn stage(
 ) -> Result<()> {
     let total = size.total();
     let mut copied = 0;
-    for file in PayloadFile::ALL {
+    let base = destination.join(super::BASE_DIR);
+    create_parent(&base)?;
+    fs::create_dir(&base)
+        .context("cannot reserve a new EFI/ArchStage folder. Check for a previous installation")?;
+    for &file in source.files() {
         let from = source.path(file);
         let to = join_relative(destination, file.staged_path());
         copy_durably(&from, &to, |written| {
@@ -59,7 +63,7 @@ pub fn write_oobe(destination: &Path, json: &str) -> Result<PathBuf> {
     let path = join_relative(destination, OOBE_PATH);
     create_parent(&path)?;
     let mut file =
-        File::create(&path).with_context(|| format!("could not create {}", path.display()))?;
+        File::create_new(&path).with_context(|| format!("could not create {}", path.display()))?;
     io::Write::write_all(&mut file, json.as_bytes())
         .and_then(|()| file.sync_all())
         .with_context(|| format!("could not write {}", path.display()))?;
@@ -70,7 +74,7 @@ pub fn write_oobe(destination: &Path, json: &str) -> Result<PathBuf> {
 fn copy_durably(from: &Path, to: &Path, mut on_progress: impl FnMut(u64)) -> Result<()> {
     create_parent(to)?;
     let mut reader = File::open(from)?;
-    let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES as usize, File::create(to)?);
+    let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES as usize, File::create_new(to)?);
     let mut written = 0;
     loop {
         let chunk = io::copy(&mut (&mut reader).take(COPY_CHUNK_BYTES), &mut writer)

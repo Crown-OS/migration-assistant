@@ -1,37 +1,37 @@
-//! Migration Assistant: stages the CrownOS live installer from a running Windows or
-//! Linux system and hands off to it through a one-shot UEFI boot entry.
-//!
-//! See `CLAUDE.md` for the architecture.
-
+//! Native CrownUI assistant. Only the staging process opens disks and firmware.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-use std::process::ExitCode;
+mod arguments;
+#[cfg(any(target_os = "linux", windows))]
+mod stage;
+mod wizard;
 
-use anyhow::{Context as _, Result};
-use migration_platform::Platform;
+use anyhow::Result;
+use arguments::Start;
+use crownui::{AppConfig, kit};
 
 #[cfg(target_os = "linux")]
 type Host = migration_platform_linux::Linux;
 #[cfg(windows)]
 type Host = migration_platform_windows::Windows;
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("Migration Assistant runs on Windows and Linux hosts only");
 
-fn main() -> ExitCode {
-    match start() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            Host::report_fatal(&format!("{error:#}"));
-            ExitCode::FAILURE
+fn main() -> Result<()> {
+    let start = Start::parse(std::env::args_os().skip(1))?;
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use migration_platform::Platform;
+        if matches!(start, Start::Stage { .. }) {
+            Host::require_elevation()?;
+            Host::adopt_invoking_desktop();
+        } else if Host::require_elevation().is_ok() && !cfg!(debug_assertions) {
+            anyhow::bail!("Open Migration Assistant as your normal user.");
         }
     }
-}
-
-fn start() -> Result<()> {
-    Host::require_elevation()?;
-    Host::adopt_invoking_desktop();
-    Host::enable_firmware_access()?;
-    let payload = std::env::args_os().nth(1).map(PathBuf::from);
-    migration_ui::run::<Host>(payload.as_deref()).context("the window could not be opened")
+    let config = AppConfig::new("CrownOS Migration Assistant")
+        .app_id("org.crownos.MigrationAssistant")
+        .size(860, 565)
+        .min_size(680, 465)
+        .font(kit::inter_font().to_vec(), Some(kit::INTER_FAMILY));
+    crownui::run(wizard::root(start), config)?;
+    Ok(())
 }

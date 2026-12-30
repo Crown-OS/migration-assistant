@@ -12,14 +12,8 @@ const MAX_ECHOED_CHARS: usize = 300;
 
 /// Fails on a non-zero exit or on anything written to the error stream.
 pub fn run(script: &str) -> Result<String> {
-    let output = hidden("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-        ])
+    let output = hidden(r"WindowsPowerShell\v1.0\powershell.exe")?
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
         .arg(encode_script(script))
         .output()
         .context("could not start powershell.exe, which the disk operations require")?;

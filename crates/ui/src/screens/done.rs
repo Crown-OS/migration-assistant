@@ -40,9 +40,7 @@ pub fn view<P>(state: &AppState<P>) -> Element<'_, Message> {
             .spacing(CARD_GAP)
             .align_y(Alignment::Center),
             callout(Tone::Success, "When you restart").body(format!(
-                "The CrownOS installer starts automatically and finishes the install. It will ask \
-                 you for a username and password then. Afterwards you can choose between CrownOS \
-                 and {os} every time this PC starts."
+                "The live installer asks you to confirm the disk layout again. Check that it keeps {os} before you continue."
             )),
             TextStyle::Body
                 .text("Not restarting now? Nothing is lost. The installer runs once, on the next restart.")

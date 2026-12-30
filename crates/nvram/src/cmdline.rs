@@ -1,6 +1,8 @@
 //! The kernel command line carried in the load option. Its parameters are a cross-repo
 //! contract with archiso and `crownos-installer`; see `CLAUDE.md`.
 
+use anyhow::{Result, bail};
+use install_platform::SNAPDRAGON_KERNEL_ARGUMENTS;
 use uuid::Uuid;
 
 use migration_payload::{BASE_DIR, OOBE_PATH, PayloadFile};
@@ -10,9 +12,35 @@ use migration_util::utf16::encode_utf16le_nul;
 pub const COW_SPACE_MIB: u64 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootTarget {
+    X86_64,
+    Arm64,
+    Snapdragon,
+}
+
+impl BootTarget {
+    pub fn for_payload(platform: &str, kernel: PayloadFile) -> Result<Self> {
+        match (platform, kernel) {
+            ("x86_64", PayloadFile::Kernel) => Ok(Self::X86_64),
+            ("arm64", PayloadFile::ArmKernel) => Ok(Self::Arm64),
+            ("snapdragon", PayloadFile::ArmKernel) => Ok(Self::Snapdragon),
+            _ => bail!("The staged kernel does not match the installation platform."),
+        }
+    }
+
+    pub(crate) fn file(self) -> PayloadFile {
+        match self {
+            Self::X86_64 => PayloadFile::Kernel,
+            Self::Arm64 | Self::Snapdragon => PayloadFile::ArmKernel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCmdline {
     pub staging_partuuid: Uuid,
     pub auto_install: bool,
+    pub target: BootTarget,
 }
 
 impl KernelCmdline {
@@ -23,14 +51,29 @@ impl KernelCmdline {
         let Self {
             staging_partuuid: partuuid,
             auto_install,
+            target,
         } = self;
-        format!(
+        let mut options = format!(
             "archisobasedir={BASE_DIR} archisodevice=/dev/disk/by-partuuid/{partuuid} copytoram=y \
              cow_spacesize={COW_SPACE_MIB}M crownos.stage=1 crownos.stage_partuuid={partuuid} \
              crownos.oobe={OOBE_PATH} oobe_file=/run/archiso/bootmnt/{OOBE_PATH} \
-             auto_install={auto_install} initrd={}",
-            PayloadFile::Initramfs.efi_path(),
-        )
+             auto_install={auto_install}",
+        );
+        // EFI options replace the UKI command line on a staged boot.
+        match target {
+            BootTarget::Snapdragon => {
+                for argument in SNAPDRAGON_KERNEL_ARGUMENTS {
+                    options.push(' ');
+                    options.push_str(argument);
+                }
+            }
+            BootTarget::X86_64 => {
+                options.push_str(" initrd=");
+                options.push_str(&PayloadFile::Initramfs.efi_path());
+            }
+            BootTarget::Arm64 => {}
+        }
+        options
     }
 
     /// The load option's `OptionalData`: NUL-terminated UTF-16LE, as the EFI stub reads it.
@@ -48,6 +91,7 @@ pub mod fixtures {
         KernelCmdline {
             staging_partuuid: ESP_PARTUUID,
             auto_install: true,
+            target: super::BootTarget::X86_64,
         }
     }
 }
@@ -90,6 +134,48 @@ mod tests {
     fn the_initrd_path_is_last_and_backslashed() {
         let rendered = cmdline().render();
         assert!(rendered.ends_with("initrd=\\EFI\\ArchStage\\boot\\x86_64\\initramfs-linux.img"));
+    }
+
+    #[test]
+    fn arm_uses_the_unified_images_embedded_initramfs() {
+        let command = KernelCmdline {
+            target: BootTarget::Arm64,
+            auto_install: false,
+            ..cmdline()
+        };
+        assert!(!command.render().contains("initrd="));
+        assert!(command.render().contains("copytoram=y"));
+        assert_eq!(
+            command.target.file().efi_path(),
+            r"\EFI\ArchStage\boot\aarch64\crownos.efi"
+        );
+    }
+
+    #[test]
+    fn only_the_snapdragon_load_option_keeps_the_board_power_parameters() -> Result<()> {
+        for (platform, file) in [
+            ("arm64", PayloadFile::ArmKernel),
+            ("snapdragon", PayloadFile::ArmKernel),
+            ("x86_64", PayloadFile::Kernel),
+        ] {
+            let command = KernelCmdline {
+                target: BootTarget::for_payload(platform, file)?,
+                auto_install: false,
+                ..cmdline()
+            };
+            let text = decode_utf16le(&command.encode());
+            let parameters: Vec<_> = text
+                .trim_end_matches('\0')
+                .split_ascii_whitespace()
+                .collect();
+            for argument in ["clk_ignore_unused", "pd_ignore_unused"] {
+                assert_eq!(parameters.contains(&argument), platform == "snapdragon");
+            }
+            assert_eq!(command.target.file(), file);
+        }
+        assert!(BootTarget::for_payload("snapdragon", PayloadFile::Kernel).is_err());
+        assert!(BootTarget::for_payload("apple-silicon", PayloadFile::ArmKernel).is_err());
+        Ok(())
     }
 
     #[test]

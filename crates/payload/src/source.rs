@@ -1,4 +1,4 @@
-//! Finding and sanity-checking a local payload. Downloading is a deliberate non-goal.
+//! Discover and inspect a local tree. Only signed trees can enter the staging flow.
 
 use std::fs::{self, File};
 use std::io::Read as _;
@@ -10,11 +10,12 @@ use super::{PayloadFile, PayloadSize};
 
 const MAGIC_LEN: u64 = 4;
 
-/// An extracted CrownOS ISO tree with all three payload files present.
+/// An extracted CrownOS image tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
-    root: PathBuf,
-    kernel: String,
+    pub(crate) root: PathBuf,
+    pub(crate) kernel: String,
+    pub(crate) release: Option<super::verified::Release>,
 }
 
 impl Source {
@@ -69,6 +70,7 @@ impl Source {
         }
         let source = Self {
             root: root.to_path_buf(),
+            release: None,
             kernel: kernel
                 .with_context(|| format!("{} does not contain a kernel", boot.display()))?,
         };
@@ -85,6 +87,18 @@ impl Source {
         Ok(source)
     }
 
+    pub fn files(&self) -> &'static [PayloadFile] {
+        if self.kernel.is_empty() {
+            &PayloadFile::ARM
+        } else {
+            &PayloadFile::ALL
+        }
+    }
+
+    pub fn boot_file(&self) -> PayloadFile {
+        self.files()[0]
+    }
+
     pub fn path(&self, file: PayloadFile) -> PathBuf {
         self.root.join(file.iso_path(&self.kernel))
     }
@@ -97,21 +111,35 @@ impl Source {
                 .len())
         };
         Ok(PayloadSize {
-            kernel: size_of(PayloadFile::Kernel)?,
-            initramfs: size_of(PayloadFile::Initramfs)?,
-            root_image: size_of(PayloadFile::RootImage)?,
+            kernel: size_of(self.boot_file())?,
+            initramfs: if self.kernel.is_empty() {
+                0
+            } else {
+                size_of(PayloadFile::Initramfs)?
+            },
+            root_image: size_of(if self.kernel.is_empty() {
+                PayloadFile::ArmRootImage
+            } else {
+                PayloadFile::RootImage
+            })?,
         })
     }
 
     /// Catches truncated or wrong files before the disk is touched; not a signature check.
     pub fn verify(&self) -> Result<()> {
-        PayloadFile::ALL
-            .into_iter()
-            .try_for_each(|file| self.verify_file(file))
+        self.files()
+            .iter()
+            .try_for_each(|&file| self.verify_file(file))
     }
 
     pub fn describe(&self) -> String {
-        format!("CrownOS payload from {}", self.root.display())
+        match &self.release {
+            Some(release) => format!(
+                "Verified CrownOS {} · {}",
+                release.version, release.platform
+            ),
+            None => format!("CrownOS payload from {}", self.root.display()),
+        }
     }
 
     fn verify_file(&self, file: PayloadFile) -> Result<()> {
@@ -121,11 +149,11 @@ impl Source {
             .and_then(|opened| opened.take(MAGIC_LEN).read_to_end(&mut head))
             .with_context(|| format!("could not read {}", path.display()))?;
         let (valid, problem) = match file {
-            PayloadFile::Kernel => (
+            PayloadFile::Kernel | PayloadFile::ArmKernel => (
                 head.starts_with(b"MZ"),
                 "does not look like a bootable kernel. This PC's firmware would refuse to start it.",
             ),
-            PayloadFile::RootImage => (
+            PayloadFile::RootImage | PayloadFile::ArmRootImage => (
                 head.starts_with(b"hsqs"),
                 "does not look like a squashfs image. It may have been truncated.",
             ),

@@ -1,11 +1,11 @@
 //! The one-shot UEFI handoff: a `Boot####` load option for the staged kernel, then
-//! `BootNext`. `BootOrder` is never touched, so a failed install leaves nothing permanent.
+//! `BootNext`. `BootOrder` is never changed.
 
 mod cmdline;
 mod entry;
 
-pub use cmdline::KernelCmdline;
-pub use entry::install;
+pub use cmdline::{BootTarget, KernelCmdline};
+pub use entry::{ensure_available, install};
 
 use anyhow::Result;
 use efivar::VarManager;

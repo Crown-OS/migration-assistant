@@ -1,9 +1,8 @@
-//! A fully validated install. Every refusal happens in [`Plan::build`], before anything is
-//! written, so the whole decision is testable without a disk.
+//! A reviewable layout. Execution must compare it against a fresh survey before any change.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use uuid::Uuid;
 
 use crate::Machine;
@@ -12,16 +11,16 @@ use migration_oobe::{
     AiFeatures, AndroidApps, Browser, DeveloperTools, Install, Locale, Oobe, Staging, SwapPlan,
     Target, WindowsApps,
 };
-use migration_payload::BASE_DIR;
+use migration_payload::{BASE_DIR, PayloadSize};
+use migration_platform::HostOs;
 use migration_preflight::Severity;
 use migration_staging::{Location, StagingPlan};
-use migration_util::bytes::{GIB, format_bytes};
+use migration_util::bytes::{GIB, align_down, format_bytes};
 
 const MIN_SWAP_BYTES: u64 = 2 * GIB;
 const MAX_SWAP_BYTES: u64 = 8 * GIB;
 
-/// The review screen is the user's consent, so the Linux side does not ask again.
-const AUTO_INSTALL: bool = true;
+const AUTO_INSTALL: bool = false;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -30,9 +29,12 @@ pub struct Plan {
     pub esp: Partition,
     pub shrink: ShrinkPlan,
     pub staging: StagingPlan,
+    pub(crate) original: Vec<Partition>,
+    pub(crate) payload_size: PayloadSize,
+    pub(crate) locale: Locale,
+    host_os: HostOs,
     host_partuuid: Uuid,
     esp_partuuid: Uuid,
-    locale: Locale,
     swap_bytes: u64,
 }
 
@@ -41,7 +43,20 @@ impl Plan {
         if let Some(blocker) = machine.report.at_least(Severity::Blocker).next() {
             bail!("this PC is not ready for CrownOS yet: {}", blocker.title);
         }
-        let shrink = ShrinkPlan::new(&machine.host, machine.supported, requested)?;
+        ensure!(
+            (machine.min_allocation()..=machine.max_allocation()).contains(&requested),
+            "Choose an allocation in the reviewed range."
+        );
+        let requested = align_down(requested);
+        let shrink = match machine.free_region {
+            Some(region) => ShrinkPlan {
+                current_size: machine.host.size,
+                new_size: machine.host.size,
+                freed_bytes: requested,
+                free_start: region.start,
+            },
+            None => ShrinkPlan::new(&machine.host, machine.supported, requested)?,
+        };
         let staging = StagingPlan::decide(
             machine.payload_size,
             machine.esp_free,
@@ -58,6 +73,9 @@ impl Plan {
         )?;
         Ok(Self {
             disk: machine.disk.clone(),
+            original: machine.partitions.clone(),
+            payload_size: machine.payload_size,
+            host_os: machine.report.facts.host,
             host: machine.host,
             esp: machine.esp,
             shrink,
@@ -69,15 +87,26 @@ impl Plan {
         })
     }
 
+    pub const fn needs_resize(&self) -> bool {
+        self.shrink.current_size != self.shrink.new_size
+    }
+
     pub const fn auto_install(&self) -> bool {
         AUTO_INSTALL
     }
 
     /// The handoff payload, once the staging medium (and so its PARTUUID) exists.
-    pub fn oobe(&self, staging_partuuid: Uuid) -> Oobe {
+    pub fn oobe(&self, staging_partuuid: Uuid, platform: &str, release_version: &str) -> Oobe {
         let location = self.staging.location;
         Oobe {
             schema_version: migration_oobe::SCHEMA_VERSION,
+            host_os: match self.host_os {
+                HostOs::Windows => "windows",
+                HostOs::Linux => "linux",
+            }
+            .to_owned(),
+            platform: platform.to_owned(),
+            release_version: release_version.to_owned(),
             generated_by: concat!("migration-assistant ", env!("CARGO_PKG_VERSION")).to_owned(),
             generated_at_unix: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -91,10 +120,15 @@ impl Plan {
                 keep_windows: true,
                 ai_features: AiFeatures::default(),
                 ai_level: None,
-                windows_apps: WindowsApps::default(),
-                browser: Browser::default(),
+                windows_apps: WindowsApps::Disabled,
+                browser: if matches!(platform, "arm64" | "snapdragon") {
+                    Browser::Firefox
+                } else {
+                    Browser::default()
+                },
                 developer_tools: DeveloperTools::default(),
                 android_apps: AndroidApps::default(),
+                gaming: migration_oobe::Gaming::Disabled,
             },
             target: Target {
                 esp_partuuid: self.esp_partuuid.to_string(),
@@ -131,26 +165,35 @@ impl Plan {
         let staging = match self.staging.location {
             Location::Esp => "Copy the CrownOS installer onto this PC's EFI partition.".to_owned(),
             Location::Partition { size, .. } => format!(
-                "Create a temporary {} partition to install from, and remove it afterwards.",
+                "Create a temporary {} partition for the installer.",
                 format_bytes(size)
             ),
         };
         vec![
+            if self.needs_resize() {
+                format!(
+                    "Shrink {os_name} from {} to {}, freeing {}.",
+                    format_bytes(self.shrink.current_size),
+                    format_bytes(self.shrink.new_size),
+                    format_bytes(self.shrink.freed_bytes),
+                )
+            } else {
+                format!(
+                    "Use {} of unallocated space without resizing {os_name}.",
+                    format_bytes(self.shrink.freed_bytes)
+                )
+            },
             format!(
-                "Shrink {os_name} from {} to {}, freeing {}.",
-                format_bytes(self.shrink.current_size),
-                format_bytes(self.shrink.new_size),
-                format_bytes(self.shrink.freed_bytes),
+                "Use disk {} from byte {}.",
+                self.disk.id, self.shrink.free_start
             ),
             staging,
             format!(
-                "Leave {} for CrownOS itself.",
+                "Leave {} for CrownOS, including a new 1 GiB boot partition.",
                 format_bytes(self.staging.room_for_root)
             ),
             format!(
-                "Add a one-time entry to this PC's firmware so the next restart begins the CrownOS \
-                 install. {os_name} is not removed, and the restart after that boots {os_name} as \
-                 usual."
+                "Add a one-time firmware entry. {os_name} is not removed. Review the installation again after the restart."
             ),
         ]
     }
@@ -189,12 +232,12 @@ mod tests {
     #[test]
     fn the_payload_records_what_the_linux_side_needs() {
         let plan = build(&machine(60 * MIB, 500 * GIB, 200 * GIB), 100 * GIB).expect("builds");
-        let oobe = plan.oobe(STAGED_PARTUUID);
+        let oobe = plan.oobe(STAGED_PARTUUID, "x86_64", "0.6.0");
         assert_eq!(oobe.target.esp_partuuid, ESP_PARTUUID.to_string());
         assert_eq!(oobe.target.windows_partuuid, HOST_PARTUUID.to_string());
         assert_eq!(oobe.staging.partuuid, STAGED_PARTUUID.to_string());
         assert_eq!(oobe.staging.base_dir, BASE_DIR);
-        assert!(oobe.install.keep_windows && oobe.install.auto_install);
+        assert!(oobe.install.keep_windows && !oobe.install.auto_install);
         assert!(oobe.is_supported());
         assert_eq!(oobe.user, None);
         assert_eq!(
@@ -204,9 +247,23 @@ mod tests {
     }
 
     #[test]
+    fn arm_staging_does_not_request_x86_only_software() -> Result<()> {
+        let plan = build(&machine(60 * MIB, 500 * GIB, 200 * GIB), 100 * GIB)?;
+        for platform in ["arm64", "snapdragon"] {
+            let policy = plan.oobe(STAGED_PARTUUID, platform, "0.6.0").install;
+            assert_eq!(policy.browser, Browser::Firefox);
+            assert_eq!(policy.gaming, migration_oobe::Gaming::Disabled);
+            assert_eq!(policy.windows_apps, WindowsApps::Disabled);
+            assert_eq!(policy.developer_tools, DeveloperTools::default());
+            assert!(!policy.auto_install);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn partition_staging_is_reclaimable_and_excluded_from_root() {
         let plan = build(&machine(60 * MIB, 500 * GIB, 200 * GIB), 100 * GIB).expect("builds");
-        let oobe = plan.oobe(STAGED_PARTUUID);
+        let oobe = plan.oobe(STAGED_PARTUUID, "x86_64", "0.6.0");
         assert_eq!(oobe.staging.kind, StagingKind::Partition);
         assert!(oobe.staging.reclaim_after_install);
         assert_eq!(
@@ -218,7 +275,7 @@ mod tests {
     #[test]
     fn esp_staging_is_never_reclaimable() {
         let plan = build(&machine(2 * GIB, 500 * GIB, 200 * GIB), 100 * GIB).expect("builds");
-        let oobe = plan.oobe(ESP_PARTUUID);
+        let oobe = plan.oobe(ESP_PARTUUID, "x86_64", "0.6.0");
         assert_eq!(oobe.staging.kind, StagingKind::Esp);
         assert!(!oobe.staging.reclaim_after_install);
         assert_eq!(oobe.target.expected_free_bytes, plan.shrink.freed_bytes);

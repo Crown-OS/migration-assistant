@@ -1,29 +1,53 @@
-//! Undoing a failed run. Only the staging partition is ever removed: the boot entry cleans up
-//! after itself inside [`migration_nvram::install`], and the shrink is never reversed.
-
-use migration_disk::DiskId;
+//! Only a new and positively identified temporary partition can be removed.
+use anyhow::{Context as _, Result, ensure};
+use install_recovery::{Checkpoint, Journal};
+use migration_disk::Partition;
 use migration_platform::Platform;
 
-#[derive(Debug, Default)]
-pub struct Rollback {
-    staging_partition: Option<(DiskId, u32)>,
+use crate::{Plan, execute::verify_layout};
+
+#[derive(Default)]
+pub(crate) struct Rollback {
+    pub journal: Option<Journal>,
+    pub temporary: Option<Partition>,
 }
 
 impl Rollback {
-    pub fn staging_partition_created(&mut self, disk: DiskId, number: u32) {
-        self.staging_partition = Some((disk, number));
+    pub fn record(&mut self, point: Checkpoint) -> Result<()> {
+        self.journal
+            .as_mut()
+            .context("Missing installation journal.")?
+            .record(&point)?;
+        Ok(())
     }
 
-    /// Best effort; returns what was (or could not be) undone, for the failure screen.
-    pub fn run<P: Platform>(self) -> Vec<String> {
-        self.staging_partition
-            .into_iter()
-            .map(|(disk, number)| match P::delete_partition(&disk, number) {
-                Ok(()) => format!("removed the temporary partition {number}"),
-                Err(error) => {
-                    format!("could not remove the temporary partition {number} ({error:#})")
-                }
-            })
-            .collect()
+    pub fn run<P: Platform>(mut self, plan: &Plan) -> Vec<String> {
+        let Some(partition) = self.temporary.take() else {
+            return Vec::new();
+        };
+        let message = match self.remove::<P>(plan, partition) {
+            Ok(()) => format!("Removed temporary partition {}.", partition.number),
+            Err(error) => format!(
+                "Check temporary partition {} before continuing. {error:#}",
+                partition.number
+            ),
+        };
+        vec![message]
+    }
+
+    fn remove<P: Platform>(&mut self, plan: &Plan, partition: Partition) -> Result<()> {
+        verify_layout::<P>(plan, Some(partition))?;
+        let id = partition
+            .partuuid
+            .context("Missing temporary partition identity.")?;
+        ensure!(
+            plan.staging.location.is_reclaimable()
+                && !plan.original.iter().any(|p| p.partuuid == Some(id)),
+            "The partition was not created by this run."
+        );
+        self.record(Checkpoint::CleanupStarted { partition: id })?;
+        P::delete_partition(&plan.disk, &partition)?;
+        verify_layout::<P>(plan, None)?;
+        self.record(Checkpoint::TemporaryPartitionRemoved)
     }
 }

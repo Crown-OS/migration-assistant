@@ -26,22 +26,27 @@ pub fn passed_checks<'a>(machine: &Machine, os_name: &'a str) -> Vec<PassedCheck
     let secure_boot = match facts.secure_boot {
         SecureBoot::Disabled => Some(check("Secure Boot is off", "Firmware")),
         SecureBoot::Unsupported => Some(check("This PC does not use Secure Boot", "Firmware")),
-        SecureBoot::Enabled => None,
+        SecureBoot::Enabled | SecureBoot::Unknown => None,
     };
     let layout = (machine.disk.partition_table == PartitionTable::Gpt)
         .then_some(check("GPT partition layout", "Disk"));
-    let encryption = (facts.encryption != Encryption::Active).then_some(match facts.host {
-        HostOs::Windows => check("BitLocker is not protecting this drive", "Encryption"),
-        HostOs::Linux => check("LUKS is not protecting this drive", "Encryption"),
-    });
+    let encryption = matches!(facts.encryption, Encryption::None | Encryption::Available)
+        .then_some(match facts.host {
+            HostOs::Windows => check("BitLocker is not protecting this drive", "Encryption"),
+            HostOs::Linux => check("LUKS is not protecting this drive", "Encryption"),
+        });
     let filesystem = match facts.host {
         HostOs::Windows => "NTFS",
         HostOs::Linux => "Btrfs",
     };
-    let shrink = (facts.shrink_support == ShrinkSupport::Online).then(|| PassedCheck {
-        title: Cow::Owned(format!("{filesystem} can shrink while {os_name} runs")),
-        area: "System partition",
-    });
+    let shrink = if machine.free_region.is_some() {
+        Some(check("No resize required", "Unallocated space"))
+    } else {
+        (facts.shrink_support == ShrinkSupport::Online).then(|| PassedCheck {
+            title: Cow::Owned(format!("{filesystem} can shrink while {os_name} runs")),
+            area: "System partition",
+        })
+    };
     let memory = (facts.total_ram_bytes > 0).then(|| PassedCheck {
         title: Cow::Owned(format!("{} GB of memory", gib_text(facts.total_ram_bytes))),
         area: "Memory",

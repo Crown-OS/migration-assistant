@@ -4,5 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+install-preflight.workspace = true
+sha2.workspace = true
 migration-util.workspace = true
 anyhow.workspace = true

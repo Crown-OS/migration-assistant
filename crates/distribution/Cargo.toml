@@ -1,0 +1,20 @@
+[package]
+name = "migration-distribution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+install-catalog = { path = "../../../crownos-install-common/crates/install-catalog" }
+install-download = { path = "../../../crownos-install-common/crates/install-download" }
+install-platform = { path = "../../../crownos-install-common/crates/install-platform" }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+ring = "0.17"
+serde_json.workspace = true
+sha2 = "0.10"

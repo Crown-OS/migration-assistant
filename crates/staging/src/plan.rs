@@ -93,7 +93,8 @@ impl StagingPlan {
                 freed_region: freed_bytes,
             });
         }
-        let room_for_root = freed_bytes - size;
+        let offset = align_down(free_start.saturating_add(freed_bytes - size));
+        let room_for_root = offset.saturating_sub(free_start);
         if room_for_root < root_minimum {
             return Err(StagingError::WouldStarveRoot {
                 staging: size,
@@ -102,7 +103,6 @@ impl StagingPlan {
             });
         }
 
-        let offset = align_down(free_start + freed_bytes - size);
         Ok(Self {
             location: Location::Partition { offset, size },
             room_for_root,
@@ -232,6 +232,7 @@ mod tests {
             panic!("expected a partition");
         };
         assert!(offset + size <= free_start + freed);
+        assert_eq!(free_start + plan.room_for_root, offset);
         assert_eq!(offset % ALIGNMENT_BYTES, 0);
     }
 }

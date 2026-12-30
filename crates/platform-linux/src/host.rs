@@ -1,7 +1,6 @@
 //! The Linux implementation of [`Platform`].
 //!
-//! Only btrfs can shrink while mounted, so a running system on ext4, xfs, LVM or LUKS is
-//! reported as a preflight blocker rather than attempted.
+//! Only a direct single-device Btrfs root can shrink online. Other hosts need a free region.
 
 use std::borrow::Cow;
 use std::fs;
@@ -13,7 +12,7 @@ use efivar::VarManager;
 use uuid::Uuid;
 
 use super::Linux;
-use super::command::{run, run_if_success, run_with_input};
+use super::command::{required, run, run_if_success, run_with_input};
 use super::mount::Mount;
 use super::session;
 use super::wire::{self, BlockDevice, LSBLK_COLUMNS, Lsblk, RootStack};
@@ -34,7 +33,6 @@ const EFIVARS_DIR: &str = "/sys/firmware/efi/efivars";
 const SECURE_BOOT_VARIABLE: &str =
     "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d0-aa0d-00e098032b8c";
 const BASIC_DATA_TYPE: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
-const DEFAULT_SECTOR_BYTES: u32 = 512;
 
 struct RootFilesystem {
     filesystem: String,
@@ -51,11 +49,14 @@ impl Platform for Linux {
             .map_or(Cow::Borrowed("Linux"), Cow::Owned)
     }
 
+    fn journal_path() -> Result<PathBuf> {
+        Ok(PathBuf::from("/var/lib/crownos/migration/pending.jsonl"))
+    }
+
     fn require_elevation() -> Result<()> {
         ensure!(
             rustix::process::geteuid().is_root(),
-            "{APP_NAME} has to run as root: resizing a partition and writing a UEFI boot entry \
-             both need it. Start it with `sudo` or `pkexec`."
+            "Open {APP_NAME} as your normal desktop user and approve the polkit prompt."
         );
         Ok(())
     }
@@ -76,6 +77,12 @@ impl Platform for Linux {
             "UEFI variables are not available at {EFIVARS_DIR}: this PC did not boot in UEFI mode, \
              or efivarfs is not mounted"
         );
+        ensure!(
+            !rustix::fs::statvfs(EFIVARS_DIR)?
+                .f_flag
+                .contains(rustix::fs::StatVfsMountFlags::RDONLY),
+            "The firmware variable store is read-only."
+        );
         Ok(efivar::system())
     }
 
@@ -95,7 +102,13 @@ impl Platform for Linux {
                     device.path.display()
                 )
             })?;
-        let partitions = device.partitions();
+        ensure!(
+            device.ro == Some(false),
+            "The system disk must be writable."
+        );
+        let partitions = device
+            .partitions()
+            .context("The disk contains an unreadable partition.")?;
         let esp = partitions
             .iter()
             .copied()
@@ -106,8 +119,27 @@ impl Platform for Linux {
                     device.path.display()
                 )
             })?;
+        let boot = device
+            .child_numbered(esp.number)
+            .context("Cannot locate the EFI partition.")?;
+        ensure!(
+            boot.fstype.as_deref() == Some("vfat")
+                && boot.path.canonicalize()?
+                    == by_partuuid(esp.partuuid.context("The EFI partition has no PARTUUID.")?)
+                        .canonicalize()?,
+            "The EFI partition must be a unique FAT volume on the system disk."
+        );
+        let disk = to_disk(device);
+        let table = on_disk_entries(&disk)?;
+        ensure!(
+            table.len() == partitions.len()
+                && partitions
+                    .iter()
+                    .all(|p| table.contains(&(p.number, p.partuuid))),
+            "The on-disk and running partition tables differ. Check the disk before continuing."
+        );
         Ok(HostDisk {
-            disk: to_disk(device),
+            disk,
             partitions,
             host,
             esp,
@@ -115,7 +147,9 @@ impl Platform for Linux {
     }
 
     fn partitions(disk: &Disk) -> Result<Vec<Partition>> {
-        Ok(whole_disk(&lsblk(device_path(&disk.id)?)?)?.partitions())
+        whole_disk(&lsblk(device_path(&disk.id)?)?)?
+            .partitions()
+            .context("The disk contains an unreadable partition.")
     }
 
     fn supported_size(_disk: &Disk, host: &Partition) -> Result<SupportedSize> {
@@ -128,6 +162,11 @@ impl Platform for Linux {
                 max: 0,
             });
         }
+        let devices = run(Command::new("btrfs").args(["filesystem", "show", "--raw", ROOT_MOUNT]))?;
+        ensure!(
+            wire::single_device_btrfs(&devices),
+            "Only a direct, single-device Btrfs root can be resized online."
+        );
         let output =
             run(Command::new("btrfs").args(["inspect-internal", "min-dev-size", ROOT_MOUNT]))?;
         let min = wire::min_dev_size(&output).with_context(|| {
@@ -162,23 +201,46 @@ impl Platform for Linux {
         })
     }
 
+    fn check_helpers(resize: bool, dedicated: bool) -> Result<()> {
+        if resize {
+            required("btrfs")?;
+        }
+        if resize || dedicated {
+            required("partx")?;
+            required("sfdisk")?;
+            required("udevadm")?;
+        }
+        if dedicated {
+            required("mkfs.fat")?;
+        }
+        Ok(())
+    }
+
     fn free_space(path: &Path) -> Result<u64> {
         let stats = rustix::fs::statvfs(path)
             .with_context(|| format!("could not read the free space on {}", path.display()))?;
-        Ok(stats.f_bavail * stats.f_frsize)
+        if stats.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+            return Ok(0);
+        }
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
     }
 
     /// Filesystem first, then the partition: stopping between the two leaves a smaller
     /// filesystem inside an unchanged partition, which loses nothing.
     fn shrink(disk: &Disk, host: &Partition, plan: &ShrinkPlan) -> Result<()> {
         let disk_device = device_path(&disk.id)?;
+        let current = Self::locate_host()?;
+        ensure!(
+            current.disk == *disk && current.host == *host,
+            "The root partition changed before resize."
+        );
         run(Command::new("btrfs")
             .args(["filesystem", "resize"])
             .arg(plan.new_size.to_string())
             .arg(ROOT_MOUNT))
         .with_context(|| {
             format!(
-                "btrfs refused to shrink the root filesystem to {}. Nothing has been changed.",
+                "Btrfs failed to shrink the root filesystem to {}. Check the disk before continuing.",
                 format_bytes(plan.new_size)
             )
         })?;
@@ -189,10 +251,11 @@ impl Platform for Linux {
             Command::new("sfdisk").args(["--no-reread", "--no-tell-kernel", "-N", &number]).arg(disk_device),
             &format!(",{sectors}\n"),
         )
-        .context("the filesystem was shrunk but the partition table could not be updated; no data was lost")?;
+        .context("the filesystem was shrunk but the partition table could not be updated. Check the disk before continuing.")?;
         run(Command::new("partx")
             .args(["--update", "--nr", &number])
             .arg(disk_device))?;
+        run(Command::new("udevadm").args(["settle", "--timeout=10"]))?;
         Ok(())
     }
 
@@ -200,14 +263,22 @@ impl Platform for Linux {
         let partuuid = esp.partuuid.context("the EFI partition has no PARTUUID")?;
         let mounted_at = run_if_success(
             Command::new("findmnt")
-                .args(["--noheadings", "--output", "TARGET", "--source"])
+                .args([
+                    "--noheadings",
+                    "--raw",
+                    "--output",
+                    "TARGET,FSROOT,FSTYPE",
+                    "--source",
+                ])
                 .arg(format!("PARTUUID={partuuid}")),
         )?;
-        match mounted_at
-            .as_deref()
-            .and_then(|targets| targets.lines().next())
-        {
-            Some(target) => Ok(Mount::existing(PathBuf::from(target.trim()))),
+        match mounted_at {
+            Some(output) => {
+                let target = wire::mounted_esp(&output)
+                    .context("Cannot identify a single FAT EFI mount.")?;
+                ensure!(target.is_dir(), "The EFI mount is unavailable.");
+                Ok(Mount::existing(target))
+            }
             None => Mount::temporary(&by_partuuid(partuuid), "esp"),
         }
     }
@@ -220,12 +291,17 @@ impl Platform for Linux {
         let disk_device = device_path(&disk.id)?;
         let sector = u64::from(disk.logical_sector_size);
         let before = on_disk_entries(disk)?;
+        let new_guid = Uuid::new_v4();
+        ensure!(
+            offset.is_multiple_of(sector) && size.is_multiple_of(sector),
+            "The staging area does not align with the disk sectors."
+        );
         run_with_input(
             Command::new("sfdisk")
                 .args(["--no-reread", "--no-tell-kernel", "--append"])
                 .arg(disk_device),
             &format!(
-                "start={}, size={}, type={BASIC_DATA_TYPE}\n",
+                "start={}, size={}, type={BASIC_DATA_TYPE}, uuid={new_guid}\n",
                 offset / sector,
                 size / sector
             ),
@@ -237,39 +313,55 @@ impl Platform for Linux {
             )
         })?;
 
-        let (number, partuuid) = on_disk_entries(disk)?
+        let after = on_disk_entries(disk)?;
+        ensure!(
+            after.len() == before.len() + 1 && before.iter().all(|entry| after.contains(entry)),
+            "The existing partition table changed during staging."
+        );
+        let (number, partuuid) = after
             .into_iter()
-            .find(|(number, _)| before.iter().all(|(existing, _)| existing != number))
-            .context(
-                "the staging partition was written but cannot be found in the partition table",
-            )?;
+            .find(|(_, id)| *id == Some(new_guid))
+            .context("The new staging partition is missing.")?;
         run(Command::new("partx")
             .args(["--add", "--nr", &number.to_string()])
             .arg(disk_device))?;
-
+        run(Command::new("udevadm").args(["settle", "--timeout=10"]))?;
         let tree = lsblk(disk_device)?;
-        let device = whole_disk(&tree)?
+        let parent = whole_disk(&tree)?;
+        let device = parent
             .child_numbered(number)
-            .with_context(|| format!("the kernel does not show staging partition {number}"))?
-            .path
-            .clone();
-        run(Command::new("mkfs.fat")
-            .args(["-F", "32", "-n", STAGING_LABEL])
-            .arg(&device))?;
-
-        let partition = Partition {
+            .context("The kernel cannot locate the new staging partition.")?;
+        let expected = Partition {
             number,
             offset,
             size,
             partuuid,
-            type_guid: Uuid::parse_str(BASIC_DATA_TYPE).ok(),
+            type_guid: Some(Uuid::parse_str(BASIC_DATA_TYPE)?),
         };
-        Ok((partition, Mount::temporary(&device, "staging")?))
+        ensure!(
+            to_disk(parent) == *disk
+                && device.to_partition() == Some(expected)
+                && device.children.is_empty(),
+            "The kernel reports an unexpected staging partition. No filesystem was created."
+        );
+        run(Command::new("mkfs.fat")
+            .args(["-F", "32", "-n", STAGING_LABEL])
+            .arg(&device.path))?;
+        Ok((expected, Mount::temporary(&device.path, "staging")?))
     }
 
-    fn delete_partition(disk: &DiskId, number: u32) -> Result<()> {
-        let disk_device = device_path(disk)?;
-        let number = number.to_string();
+    fn delete_partition(disk: &Disk, partition: &Partition) -> Result<()> {
+        let disk_device = device_path(&disk.id)?;
+        let current = Self::locate_host()?;
+        ensure!(
+            current.disk == *disk
+                && current.partitions.contains(partition)
+                && current.host != *partition
+                && !partition.is_esp()
+                && partition.type_guid == Some(Uuid::parse_str(BASIC_DATA_TYPE)?),
+            "The temporary partition cannot be identified safely."
+        );
+        let number = partition.number.to_string();
         run(Command::new("partx")
             .args(["--delete", "--nr", &number])
             .arg(disk_device))?;
@@ -324,7 +416,10 @@ fn lsblk(device: &Path) -> Result<Lsblk> {
 }
 
 fn whole_disk(tree: &Lsblk) -> Result<&BlockDevice> {
-    tree.blockdevices.first().context("lsblk reported no disk")
+    match tree.blockdevices.as_slice() {
+        [disk] if disk.kind == "disk" => Ok(disk),
+        _ => bail!("Cannot identify a single physical system disk."),
+    }
 }
 
 fn to_disk(device: &BlockDevice) -> Disk {
@@ -333,7 +428,7 @@ fn to_disk(device: &BlockDevice) -> Disk {
         partition_table: PartitionTable::from_label(device.pttype.as_deref().unwrap_or_default()),
         guid: device.ptuuid,
         size: device.size,
-        logical_sector_size: device.logical_sector_size.unwrap_or(DEFAULT_SECTOR_BYTES),
+        logical_sector_size: device.logical_sector_size.unwrap_or(0),
     }
 }
 
@@ -342,7 +437,14 @@ fn on_disk_entries(disk: &Disk) -> Result<Vec<(u32, Option<Uuid>)>> {
     let output = run(Command::new("partx")
         .args(["--show", "--raw", "--noheadings", "--output", "NR,UUID"])
         .arg(disk_device))?;
-    Ok(wire::partx_entries(&output))
+    let entries = wire::partx_entries(&output);
+    ensure!(
+        !entries.is_empty()
+            && entries.len() == output.lines().count()
+            && entries.iter().all(|(_, id)| id.is_some()),
+        "The installed GPT partition table is incomplete."
+    );
+    Ok(entries)
 }
 
 fn by_partuuid(partuuid: Uuid) -> PathBuf {

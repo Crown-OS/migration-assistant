@@ -9,6 +9,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+install-platform = { path = "../crownos-install-common/crates/install-platform" }
+install-handoff = { path = "../crownos-install-common/crates/install-handoff" }
+install-preflight = { path = "../crownos-install-common/crates/install-preflight" }
+install-plan = { path = "../crownos-install-common/crates/install-plan" }
+install-recovery = { path = "../crownos-install-common/crates/install-recovery" }
+sha2 = "0.10"
+tempfile = "3"
 migration-util = { path = "crates/util" }
 migration-disk = { path = "crates/disk" }
 migration-oobe = { path = "crates/oobe" }
@@ -23,7 +30,6 @@ migration-app = { path = "crates/app" }
 migration-theme = { path = "crates/theme" }
 migration-widgets = { path = "crates/widgets" }
 migration-partition-editor = { path = "crates/partition-editor" }
-migration-ui = { path = "crates/ui" }
 
 anyhow = "1"
 thiserror = "2"
@@ -57,7 +63,6 @@ iced = { version = "0.14.0", default-features = false, features = [
 iced_test = "0.14.0"
 blinc_icons = "0.5.1"
 crownos-config = { path = "../crownos-config", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png"] }
 embed-resource = "3"
 
 [package]
@@ -67,15 +72,28 @@ edition.workspace = true
 description = "Migrates a Windows or Linux PC to CrownOS by staging a live installer and handing off to it on the next boot."
 
 [dependencies]
+migration-distribution = { path = "crates/distribution" }
 anyhow.workspace = true
+crownui = { path = "../crownui/crownui", default-features = false, features = ["native", "impeller", "tokio"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[target.'cfg(any(windows,target_os = "linux"))'.dependencies]
+migration-app.workspace = true
 migration-platform.workspace = true
-migration-ui.workspace = true
+migration-payload.workspace = true
+migration-oobe.workspace = true
+migration-util.workspace = true
+migration-preflight.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 migration-platform-windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 migration-platform-linux.workspace = true
+crownui = { path = "../crownui/crownui", default-features = false, features = ["wayland","static","accessibility"] }
+
+[dev-dependencies]
+crowntest = { path = "../crownui/crowntest" }
 
 [build-dependencies]
 embed-resource.workspace = true
